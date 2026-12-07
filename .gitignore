@@ -1,0 +1,3 @@
+diagnostics/
+hosts.backup-*.bak
+*.log
