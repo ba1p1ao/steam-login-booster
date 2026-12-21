@@ -8,3 +8,6 @@ src-tauri/gen/
 src-tauri/dist/
 node_modules/
 dist/
+
+# local workspace memory
+.workbuddy/
