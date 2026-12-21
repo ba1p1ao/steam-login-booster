@@ -1,195 +1,118 @@
-# Steam Login Booster
+# Steam 登录加速器 · Steam Login Booster
 
-Windows PowerShell 工具，用于解决 Steam 启动、登录缓慢的问题。当前版本：`v1.1.0`。
+Windows 桌面工具（Tauri + Rust），用于解决 Steam 启动、登录缓慢的问题。当前版本：`v2.0.0`。
 
 Steam 启动链路上有三个串行的卡顿点：
 
-1. `GetCMListForConnect` 请求 `api.steampowered.com` 超时；
-2. 随机使用 UDP 或 WebSocket 连接 CM，选到不通的 UDP 27017 时每次等 30 秒；
-3. 多账号且 `AlwaysShowUserChooser=1` 时停在账号选择窗口，等待手动点击。
+1. `GetCMListForConnect` 请求 `api.steampowered.com` 超时（DNS 污染 / 链路阻断）；
+2. Steam 每次启动会随机选择 UDP 或 WebSocket 连接 CM，选到 UDP 时如果本机 UDP 27017 不通，每个地址要等 30 秒才超时重试；
+3. 多账号且 `AlwaysShowUserChooser=1` 时停在“谁要玩游戏？”窗口等待手动点账号，等待多久启动耗时就算多久。
 
-脚本不修改 Steam 程序文件、存档、缓存或账号数据；账号选择器属于用户偏好，需要按文档手动关闭。
+本工具通过 hosts 固定 IP 或 Fast-Fail、给 Steam 快捷方式/开机启动项追加 `-websocket` 参数解决前两个问题；第三个属于 Steam 账户偏好，应用只做检测和提示，不静默修改。工具不修改 Steam 程序文件、存档、缓存或账号数据。
 
-## 模式
+## 下载与运行
 
-| 模式 | 入口 | 动作 | 适用场景 |
-| --- | --- | --- | --- |
-| 固定 IP + WebSocket | `SteamLoginBooster.ps1` / `run.bat` | hosts 固定可用边缘 IP；快捷方式、启动项追加 `-websocket` | `api.steampowered.com` 稳定可访问 |
-| Fast-Fail + WebSocket | `SteamLoginBooster.ps1 -FastFail` / `run-failfast.bat` | hosts 将 API 指向 `127.0.0.1`；快捷方式、启动项追加 `-websocket` | API 不稳定或被阻断、没有代理 |
-| 代理启动 + WebSocket | `Start-Steam-WithProxy.ps1` / `run-proxy.bat` | 临时开启 IE/WinINet 系统代理；启动 Steam 时追加 `-websocket` | API 被阻断且本机有 HTTP 代理 |
+从 GitHub Releases 下载最新的 `SteamLoginBooster-<版本>-win-x64.zip`，解压后双击 `SteamLoginBooster.exe` 即可。每个压缩包附带 `.sha256` 校验文件。
 
-## 实测
+- 系统要求：Windows 10 / 11 x64，需要 WebView2 运行时（Windows 11 已自带；Windows 10 若缺失可由系统提示或自行安装）。
+- 应用未做代码签名，首次运行可能出现 SmartScreen 提示：点击“更多信息”→“仍要运行”。
+- 修改 hosts 与受保护的快捷方式需要管理员权限：点击应用/恢复按钮时会弹出一次 UAC。
+- 写 hosts 等系统级操作由独立的管理员子进程完成，Steam 本身仍由普通权限启动，避免继承管理员权限。
+
+## 使用步骤
+
+1. 打开应用后自动检测：Steam 安装路径、hosts 当前规则、Steam 启动入口（桌面/开始菜单快捷方式与开机启动项）、账号选择器状态，以及历史启动耗时诊断。
+2. 点击 **测试 API 可达性**：应用通过系统 DNS、公共 DNS 与 DoH 收集候选 IP，逐个测试 TCP 443 + TLS + 实际 CM 列表接口并做稳定性复测，给出推荐模式与选用 IP。
+3. 点击 **应用固定 IP** 或 **启用应急 Fast-Fail**：修改前自动备份 hosts 与快捷方式参数；可选同时为快捷方式/启动项追加 `-websocket`。
+4. 可选：点击 **重启并测量**，应用会关闭 Steam、重新启动并等待 `console_log.txt` 写入本次启动耗时。
+5. 想撤销全部改动时点击 **恢复默认**：移除 hosts 中的标记区块，并按快照还原快捷方式/启动项的原始参数。
+
+### 模式说明
+
+| 模式 | 做法 | 适用场景 |
+| --- | --- | --- |
+| 固定 IP + WebSocket | hosts 写入 1~3 个实测可用的 `api.steampowered.com` 边缘 IP；快捷方式、启动项追加 `-websocket` | `api.steampowered.com` 可访问，追求最快启动 |
+| 应急 Fast-Fail + WebSocket | hosts 将 `api.steampowered.com` 指向 `127.0.0.1`，让 CM 列表请求立即失败；快捷方式、启动项追加 `-websocket` | API 被阻断/不稳定且没有可用代理 |
+
+Fast-Fail 会让依赖 `api.steampowered.com` 的部分在线功能（如部分商店/好友请求）受影响，但 Steam 会使用缓存的 CM 列表完成登录，启动最快。应用内 **恢复默认** 可随时撤销。
+
+## 实测数据
 
 以下为本机 2026-12-21 实测，代理数据来自 2026-12-07；不同地区、运营商和时段的结果会不同。
 
 | 场景 | 启动耗时 | 说明 |
 | --- | --- | --- |
-| 优化失效时 | 73.70 秒 | 连续选到 UDP，多次 30 秒超时 |
-| 固定 IP + `-websocket` | 4.82 秒 | API 正常；API 阻断窗口内为 86.82 秒 |
-| 代理启动 | 10.37 秒 | 旧版实测 |
-| Fast-Fail + `-websocket`，关闭账号选择器 | **3.37 秒** | 连续两次实测，自动登录成功 |
+| 优化失效时（21:29） | 73.70 秒 | 连续抽到 UDP，两次 30 秒超时后才走 WebSocket |
+| 固定 IP + `-websocket`（21:35，API 正常） | 4.82 秒 | `GetCMListForConnect -- got 0 Netfilter CMs and 105 WebSocket CMs` |
+| 固定 IP + `-websocket`（21:48，API 阻断窗口） | 86.82 秒 | `GetCMListForConnect` 本身等了约 85 秒，hosts 救不了整体阻断 |
+| 应急 Fast-Fail + `-websocket` | **3.37 秒** | 关闭账号选择器后，本机当前采用 |
+| 代理启动 + `-websocket`（旧版脚本，2026-12-07） | 10.37 秒 | 临时开启 IE/WinINet 系统代理后启动 |
 
-## 环境要求
+**关键结论**：只要本机到 CM 的 UDP 27017 不通，`-websocket` 就能避开随机的 30 秒超时；`GetCMListForConnect` 请求本身若被整体阻断，hosts 固定 IP 帮不上忙，需要 Fast-Fail 或代理。
 
-- Windows 10 / 11，Windows PowerShell 5.1，IPv4。
-- 固定 IP / Fast-Fail 模式需要管理员权限写 hosts（脚本自动请求 UAC）。
-- 代理启动模式需要本地 HTTP CONNECT 代理，不支持 SOCKS5 或账号密码认证。
-- 仅支持 Windows；非 Windows 系统不适用。
+## 诊断指标
 
-## 使用方法
+- **启动耗时中位数 / 最大 / ≥30s 次数**：读取 `Steam\logs\console_log.txt` 中的 `System startup time: X seconds`，取最近 12 次。
+- **GetCMListForConnect 请求**：从 `Steam\logs\connection_log.txt` 统计最近 30 天的请求次数、失败次数、失败平均耗时与最近事件。
+- **CM 连接方式**：统计最近 30 天选中 UDP / WebSocket 的次数与 `I/O Operation Failed` 超时次数。
+- **启动入口**：桌面（含公共桌面）、开始菜单（3 层内）、任务栏固定与开机启动项 `HKCU\...\Run\Steam` 中指向 `steam.exe` 的 `.lnk`/启动项；检查是否带 `-websocket`。
+- **账号选择器**：读取 `Steam\config\config.vdf` 中的 `AlwaysShowUserChooser`，值为 `0` 表示已关闭。应用只提示，不修改。
 
-```powershell
-# 查看状态、日志统计和当前配置
-.\SteamLoginBooster.ps1 -Diagnose
+## 数据与备份
 
-# 仅预览，不修改系统
-.\SteamLoginBooster.ps1 -DryRun
+所有数据存放在 `%LOCALAPPDATA%\SteamLoginBooster`：
 
-# 固定 IP + WebSocket，写入后重启 Steam 验证
-.\SteamLoginBooster.ps1 -RestartSteam
-
-# Fast-Fail + WebSocket
-.\SteamLoginBooster.ps1 -FastFail -RestartSteam
-
-# 还原 hosts 和启动参数
-.\SteamLoginBooster.ps1 -Restore -Force
-
-# 代理启动（默认探测常见本地端口，也可手动指定）
-.\Start-Steam-WithProxy.ps1
-.\Start-Steam-WithProxy.ps1 -Proxy 127.0.0.1:10808
-.\Start-Steam-WithProxy.ps1 -RestoreProxy
-```
-
-也可以双击 `run.bat`、`run-failfast.bat`、`run-proxy.bat`。
-
-### 模式选择
-
-1. API 稳定可用：用固定 IP + WebSocket。
-2. API 时通时断、整体阻断或无代理：用 Fast-Fail + WebSocket，部分在线功能可能受限。
-3. 本机有可用 HTTP 代理：用代理启动模式。
-4. 多账号且每次停在“谁要玩游戏？”：关闭账号选择器（见下文）。
-
-### 关闭账号选择器
-
-- **Steam 界面**：设置 → 账户 → 取消勾选“每次启动 Steam 时询问要使用哪个账户”（英文：Settings → Account → “Ask which account to use every time Steam starts”）。
-- **手动修改**：完全退出 Steam 后备份 `Steam\config\config.vdf`，只把 `"AlwaysShowUserChooser"` 的值从 `"1"` 改为 `"0"`，保留其余内容和编码。
-
-自动登录依赖 `loginusers.vdf` 中对应账号的 `AutoLogin=1` 和有效缓存凭据。`config.vdf` 包含会话令牌，请勿外传。
-
-## 参数
-
-### SteamLoginBooster.ps1
-
-| 参数 | 说明 |
+| 路径 | 内容 |
 | --- | --- |
-| `-Diagnose` | 查看启动耗时、CM/UDP/WebSocket 统计、启动参数、hosts 和账号选择器状态 |
-| `-DryRun` | 仅测速并预览改动，不修改系统 |
-| `-RestartSteam` | 应用后重启 Steam 并记录启动耗时 |
-| `-Restore` | 移除 hosts 标记区块并还原快捷方式/启动参数 |
-| `-FastFail` | 将 API 指向 `127.0.0.1`，快速失败后使用缓存 CM 列表 |
-| `-NoWebSocket` | 不修改快捷方式/启动项，重启 Steam 时也不加 `-websocket` |
-| `-Ip <ip1,ip2>` | 手动追加候选 IP |
-| `-SteamPath <path>` | 手动指定 Steam 安装目录 |
-| `-HostsPath <path>` | 指定 hosts 文件路径（测试用） |
-| `-Top <n>` | 保留前 N 个可用 IP，默认 `3` |
-| `-TimeoutMs <ms>` | 单个 IP 探测超时，默认 `4000` |
-| `-Force` | 跳过交互确认 |
-| `-NoElevate` | 不自动弹出 UAC，需要管理员权限时直接报错 |
+| `backups\hosts-时间戳.bak` | 每次修改 hosts 前的完整备份 |
+| `shortcuts-snapshot.json` | 快捷方式/启动项原始参数快照（用于“恢复默认”） |
+| `shortcut-backups\` | 快照的历史备份 |
+| `tasks\` | 提权子任务的临时输入/输出文件（完成后自动清理） |
+| `logs\SteamLoginBooster-yyyyMMdd.log` | 运行日志 |
 
-### Start-Steam-WithProxy.ps1
+写入 hosts 时会保留原文件编码与 BOM 形式（UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE），并调用 `ipconfig /flushdns`。
 
-| 参数 | 说明 |
-| --- | --- |
-| `-Proxy <host:port>` | 手动指定本地 HTTP 代理 |
-| `-NoWebSocket` | 启动 Steam 时不追加 `-websocket` |
-| `-KeepProxy` | 启动完成后保留系统代理设置 |
-| `-RestoreProxy` | 只还原上次保存的系统代理设置 |
-| `-TimeoutSec <seconds>` | 等待 Steam 启动完成的最长时间，默认 `180` |
-| `-SteamPath <path>` | 手动指定 Steam 安装目录 |
-| `-Force` | 跳过交互确认 |
+### 关闭账号选择器（可选，手动）
 
-## 改动与还原
-
-| 项目 | 修改内容 | 备份 / 还原 |
-| --- | --- | --- |
-| hosts | 追加独立标记区块，重复运行不重复写入 | `%ProgramData%\SteamLoginBooster\backups\hosts-*.bak`；`-Restore` 只删除本工具的区块 |
-| 快捷方式 / 启动项 | 给 Steam 快捷方式及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Steam` 追加 `-websocket` | `%LOCALAPPDATA%\SteamLoginBooster\shortcuts-snapshot.json`、`shortcut-backups\`；`-Restore` 还原 |
-| 系统代理 | 临时修改 IE/WinINet 的 `ProxyEnable`、`ProxyServer`、`AutoConfigURL` | `%LOCALAPPDATA%\SteamLoginBooster\proxy-backups\`、`proxy-snapshot.json`；启动后自动还原或 `-RestoreProxy` |
-| 账号选择器（手动） | `config.vdf` 中 `AlwaysShowUserChooser` 由 `1` 改为 `0` | 在 Steam 设置中重新勾选，或退出 Steam 后改回 `1`；本机备份位于 `%LOCALAPPDATA%\SteamLoginBooster\steam-config-backups\` |
-
-脚本不会删除文件，也不会修改 Steam 安装目录中的程序文件、`userdata`、`steamapps`、存档或缓存。新建或重建 Steam 快捷方式后，需要重新运行脚本补充 `-websocket`。
-
-## 验证
-
-```powershell
-.\SteamLoginBooster.ps1 -Diagnose
-```
-
-检查输出中的“Steam 快捷方式/启动项: N/N 已包含 -websocket”、hosts 模式和账号选择器状态。也可以查看：
-
-- `Steam\logs\console_log.txt`：`System startup time: x.xx seconds`
-- `Steam\logs\connection_log.txt`：`Defaulting back to WebSocket because -websocket`、`RecvMsgClientLogOnResponse() ... 'OK'`
-- `Steam\logs\steamui_login.txt`：`Starting auto-login early`
-
-关闭账号选择器后，正常启动通常在 3~6 秒完成。
+多账号时 Steam 每次启动都会显示“谁要玩游戏？”窗口。在完成一次账号选择后关闭 Steam，编辑 `Steam\config\config.vdf`，在 `"Auth"` 段把 `"AlwaysShowUserChooser"` 改为 `"0"`（建议先备份该文件），之后会直接用缓存凭据自动登录。本应用不会自动修改该字段。
 
 ## 常见问题
 
-**所有候选 IP 都失败，或固定 IP 在晚高峰仍等 80 秒以上？**
+- **SmartScreen 提示“Windows 已保护你的电脑”**：应用未签名，点“更多信息”→“仍要运行”。
+- **点击应用后没有弹 UAC 或等待很久**：提权会启动本应用的管理员子进程执行任务，若被安全软件拦截会超时报错，重试即可。
+- **杀毒软件误报**：工具会修改 hosts 并扫描快捷方式，行为上可能触发启发式告警；可从源码自行构建校验。
+- **恢复默认能做什么**：移除 hosts 里的 `SteamLoginBooster` 标记区块，并还原快照中的快捷方式参数；没有快照时会兜底移除 `-websocket`。
+- **和旧版 PowerShell 脚本的关系**：`legacy/` 目录保留了 v1.1.0 的脚本（含代理启动模式）。Rust 版与旧版共用同一套 hosts 标记与快照格式，可互相识别；需要使用临时系统代理时仍可用 `legacy/Start-Steam-WithProxy.ps1`。
 
-当前网络对 Steam API 整体阻断，固定 IP 无法解决。改用 `Start-Steam-WithProxy.ps1`，或使用 `SteamLoginBooster.ps1 -FastFail -RestartSteam`。
+## 从源码构建
 
-**启动仍偶尔很慢或随机变慢？**
-
-检查启动入口是否缺少 `-websocket`，运行 `-Diagnose` 确认就绪数量；新建快捷方式后重新运行脚本。
-
-**Fast-Fail 后连不上 Steam？**
-
-可能是缓存的 WebSocket CM 列表为空或失效：先运行 `SteamLoginBooster.ps1 -Restore -Force`，用正常网络或代理启动一次 Steam 刷新列表，再重新应用 Fast-Fail。
-
-**仍停在账号选择窗口？**
-
-这是 `AlwaysShowUserChooser=1` 导致的，与网络无关。按“关闭账号选择器”处理。
-
-**需要每次开机运行吗？**
-
-固定 IP 和 Fast-Fail 模式不需要，hosts 与启动参数会持久生效；仅在 IP 失效、切换模式或快捷方式重建后重跑。代理启动模式按需运行。
-
-**会影响商店、下载等功能吗？**
-
-固定 IP 只改变 `api.steampowered.com` 的解析，不改变账号地区；Fast-Fail 会拦截该域名，部分在线功能可能受限；代理模式在启动后还原系统代理。
-
-**为什么设置 WinHTTP 代理无效？**
-
-Steam 的 CM 请求不跟随 WinHTTP 代理，但会跟随 IE/WinINet 系统代理，因此脚本使用后者。
-
-**如何完全还原所有改动？**
+需要 Rust stable 工具链与 WebView2 运行时；Windows 上推荐 MSVC 工具链（GitHub Actions 使用 `windows-latest`）：
 
 ```powershell
-.\SteamLoginBooster.ps1 -Restore -Force
-.\Start-Steam-WithProxy.ps1 -RestoreProxy
+cd src-tauri
+cargo build --release --locked --features tauri/custom-protocol
+# 产物: src-tauri\target\release\SteamLoginBooster.exe
 ```
 
-账号选择器在 Steam 设置中重新启用，或退出 Steam 后把 `AlwaysShowUserChooser` 改回 `1`。
+也可以用 Tauri CLI：`cargo install tauri-cli --locked` 后执行 `cargo tauri build`（生成 NSIS 安装包，需要网络下载 NSIS）。
 
-## 安全说明
+运行测试：`cargo test --manifest-path src-tauri/Cargo.toml`（hosts 标记区块、参数注入、DNS 响应解析、日志解析等纯逻辑）。
 
-- 本工具不包含 Steam 客户端补丁、注入、破解或“入库”功能，与 Valve / Steam 官方无关。
-- 首次使用建议先运行 `-DryRun` 查看将写入的内容。
-- 企业管控电脑可能禁止修改 hosts 或快捷方式；需要时请以管理员身份运行。
-- 因网络环境差异，本工具不保证对所有网络都有效。
+发布：推送 `v*` 标签（如 `v2.0.0`）会触发 `.github/workflows/release.yml`，在 `windows-latest` 上构建、打包便携 zip 与 `.sha256` 并上传 GitHub Release。
 
-## 日志与测试
+## 目录结构
 
-- 固定 IP / Fast-Fail 日志：`%LOCALAPPDATA%\SteamLoginBooster\logs\SteamLoginBooster-YYYYMMDD.log`
-- 代理启动日志：`%LOCALAPPDATA%\SteamLoginBooster\logs\SteamProxyLauncher-YYYYMMDD.log`
-- 不修改系统 hosts 的测试方式：
-
-```powershell
-Copy-Item C:\Windows\System32\drivers\etc\hosts .\hosts-test
-.\SteamLoginBooster.ps1 -HostsPath .\hosts-test -DryRun
-.\SteamLoginBooster.ps1 -HostsPath .\hosts-test -Force
-.\SteamLoginBooster.ps1 -HostsPath .\hosts-test -Restore -Force
+```
+src/                    Tauri 前端（原生 HTML / CSS / JS，无 Node 依赖）
+src-tauri/              Rust 后端（Tauri v2）
+  src/core/             hosts / 快捷方式 / 启动项 / 网络探测 / 诊断 / 工具
+  src/elevated.rs       UAC 提权子任务
+  src/commands.rs       Tauri 命令
+  icons/                应用图标
+legacy/                 旧版 PowerShell 脚本（v1.1.0，归档）
+.github/workflows/      GitHub Actions 发布流程
 ```
 
-脚本以 UTF-8 BOM 保存，兼容 Windows PowerShell 5.1。项目使用 MIT License，详见 [LICENSE](LICENSE)。
+## 许可
+
+[MIT](LICENSE)

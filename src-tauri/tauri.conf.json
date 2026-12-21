@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SteamLoginBooster",
+  "mainBinaryName": "SteamLoginBooster",
+  "version": "2.0.0",
+  "identifier": "io.github.ba1p1ao.steamloginbooster",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Steam 登录加速器",
+        "width": 1080,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 620,
+        "center": true,
+        "resizable": true,
+        "maximizable": true,
+        "dragDropEnabled": false,
+        "backgroundColor": "#0f141b"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "category": "Utility",
+    "shortDescription": "解决 Steam 启动/登录卡顿的 Windows 工具",
+    "longDescription": "通过 hosts 固定解析、Fast-Fail 以及为 Steam 快捷方式/开机启动项追加 -websocket 参数，解决 Steam 启动和登录缓慢的问题。",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

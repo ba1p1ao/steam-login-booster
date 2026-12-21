@@ -1,3 +1,10 @@
 diagnostics/
 hosts.backup-*.bak
 *.log
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/dist/
+node_modules/
+dist/

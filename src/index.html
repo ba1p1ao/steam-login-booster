@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Steam 登录加速器</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="34" height="34">
+            <defs>
+              <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#66c0f4" />
+                <stop offset="1" stop-color="#1a9fff" />
+              </linearGradient>
+            </defs>
+            <circle cx="24" cy="24" r="22" fill="url(#lg)" />
+            <path d="M14 27l8-14 4 8 4-5 4 11" fill="none" stroke="#0b1620" stroke-width="3.2"
+              stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div>
+          <h1>Steam 登录加速器 <span class="ver" id="version">v2.0.0</span></h1>
+          <p class="sub">解决 Steam 启动 / 登录卡顿：固定解析 · Fast-Fail · 强制 WebSocket</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="admin-pill" id="adminPill">-</span>
+        <button class="btn ghost" id="btnRefresh">重新检测</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="stats" id="stats"></section>
+
+      <section class="grid">
+        <div class="col">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>线路测试</h2>
+              <button class="btn primary small" id="btnProbe">测试 API 可达性</button>
+            </div>
+            <div id="probeArea" class="probe-area"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>应用加速</h2>
+            </div>
+            <label class="check">
+              <input type="checkbox" id="chkWs" checked />
+              <span>同时为 Steam 快捷方式 / 开机启动项追加 <code>-websocket</code></span>
+            </label>
+            <div class="actions">
+              <button class="btn primary" id="btnApplyFixed" disabled>应用固定 IP</button>
+              <button class="btn warn" id="btnApplyFailFast">启用应急 Fast-Fail</button>
+              <button class="btn ghost" id="btnRestore">恢复默认</button>
+            </div>
+            <div class="hint" id="applyHint">先测试线路，或直接启用 Fast-Fail。</div>
+            <div class="divider"></div>
+            <div class="restart-row">
+              <div>
+                <strong>重启 Steam 并测量启动耗时</strong>
+                <div class="muted small">重启会关闭当前 Steam，测量结果写入日志</div>
+              </div>
+              <button class="btn" id="btnRestart">重启并测量</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>操作日志</h2>
+              <button class="btn ghost small" id="btnOpenData">打开数据目录</button>
+            </div>
+            <div id="eventLog" class="event-log"></div>
+          </div>
+        </div>
+
+        <div class="col">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>诊断信息</h2>
+              <span class="muted small" id="diagUpdated"></span>
+            </div>
+            <div id="diagArea"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="modalRoot"></div>
+    <div id="toastRoot" class="toast-root"></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
