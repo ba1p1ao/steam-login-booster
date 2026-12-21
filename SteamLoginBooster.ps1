@@ -3,12 +3,14 @@
     Steam 登录加速工具 / Steam Login Booster
 
 .DESCRIPTION
-    针对 Steam 启动/登录卡在 "GetCMListForConnect -- web API call failed (status = 0)"
-    的问题：自动寻找 api.steampowered.com 当前可用的 Akamai 边缘 IP，测速后写入
-    hosts 的独立标记区块，跳过可能被污染或超时的 DNS 解析。
+    已定位到两个串行的卡顿点：
+    1. GetCMListForConnect 请求超时（DNS 污染/链路阻断）——通过固定 IP 解决；
+    2. Steam 每次启动会随机选择 UDP 或 WebSocket 连接 CM，选到 UDP 时如果
+       本机 UDP 27017 不通，每个地址要等 30 秒才超时重试——通过给 Steam 快捷方式
+       和开机启动项追加 -websocket 参数，强制走 WebSocket(443) 解决。
 
-    只修改系统 hosts 文件，并在修改前自动备份；不接触 Steam 安装目录、userdata、
-    steamapps、存档或账号数据，也不会删除任何缓存。
+    默认会修改系统 hosts、Steam 快捷方式与开机启动项，并在修改前自动备份；
+    不接触 Steam 安装目录、userdata、steamapps、存档或账号数据，也不会删除任何缓存。
 
 .PARAMETER Restore
     移除 hosts 中由本工具写入的标记区块，恢复为普通 DNS 解析。
@@ -26,7 +28,11 @@
 
 .PARAMETER RestartSteam
     写入 hosts 后自动重启 Steam 并测量本次启动耗时。
-    重启由非提权的父进程执行，避免 Steam 以管理员权限运行。
+    重启会带 -websocket 参数；由非提权的父进程执行，避免 Steam 以管理员权限运行。
+
+.PARAMETER NoWebSocket
+    不修改 Steam 快捷方式/开机启动项的启动参数，重启 Steam 时也不加 -websocket
+    （仅做 hosts 固定 IP）。默认会追加 -websocket 以跳过 UDP CM 的 30 秒超时。
 
 .PARAMETER Force
     跳过交互确认（用于脚本/自动化）。
@@ -73,6 +79,7 @@ param(
     [switch]$Diagnose,
     [switch]$FastFail,
     [switch]$RestartSteam,
+    [switch]$NoWebSocket,
     [switch]$Force,
     [switch]$NoElevate,
     [switch]$Elevated,
@@ -85,7 +92,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
 $script:SystemHosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 $script:MarkerBegin = '# >>> SteamLoginBooster BEGIN (auto-generated; run -Restore to remove)'
 $script:MarkerEnd = '# <<< SteamLoginBooster END'
@@ -361,8 +368,341 @@ function Get-CmStats {
     }
 }
 
-function Show-Diagnosis {
+function Get-CmConnectionStats {
     param([string]$SteamRoot)
+
+    $result = [pscustomobject]@{ UdpChosen = 0; WsChosen = 0; UdpTimeouts = 0; WsTimeouts = 0 }
+    $log = Join-Path $SteamRoot 'logs\connection_log.txt'
+    if (-not (Test-Path -LiteralPath $log)) { return $result }
+
+    $cutoff = (Get-Date).AddDays(-30).ToString('yyyy-MM-dd')
+    $stream = $null
+    $reader = $null
+    try {
+        # Steam 运行时日志处于打开状态，需要 ReadWrite 共享才能读取
+        $stream = [IO.File]::Open($log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $reader = New-Object IO.StreamReader($stream)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($line.Length -lt 12 -or $line[0] -ne '[') { continue }
+            if ($line.Substring(1, 10) -lt $cutoff) { continue }
+            if ($line -match 'we rolled \d+ - using UDP as default') { $result.UdpChosen++ }
+            elseif ($line -match 'we rolled \d+ - using WebSockets as default') { $result.WsChosen++ }
+            elseif ($line -match "ConnectionDisconnected\('I/O Operation Failed'\).*UDP\)") { $result.UdpTimeouts++ }
+            elseif ($line -match "ConnectionDisconnected\('I/O Operation Failed'\).*WebSocket\)") { $result.WsTimeouts++ }
+        }
+    } catch {
+    } finally {
+        if ($reader) { $reader.Close() }
+        if ($stream) { $stream.Close() }
+    }
+    return $result
+}
+
+function Get-SteamLaunchTargets {
+    param([string]$SteamRoot)
+
+    $exe = [IO.Path]::GetFullPath((Join-Path $SteamRoot 'steam.exe'))
+    $targets = New-Object System.Collections.Generic.List[object]
+
+    # 桌面可能很大（甚至重定向到 D:\Desktop），只扫描顶层；开始菜单/固定到任务栏的快捷方式最多向下 3 层
+    $scanList = @(
+        @{ Path = [Environment]::GetFolderPath('DesktopDirectory'); Depth = 0 },
+        @{ Path = [Environment]::GetFolderPath('CommonDesktopDirectory'); Depth = 0 },
+        @{ Path = [Environment]::GetFolderPath('StartMenu'); Depth = 3 },
+        @{ Path = [Environment]::GetFolderPath('CommonStartMenu'); Depth = 3 },
+        @{ Path = (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch'); Depth = 3 },
+        @{ Path = (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'); Depth = 1 }
+    )
+
+    $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $seenLinks = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $shell = New-Object -ComObject WScript.Shell
+
+    foreach ($item in $scanList) {
+        $dir = $item.Path
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        if (-not $seenDirs.Add($dir)) { continue }
+        if ($item.Depth -gt 0) {
+            $files = @(Get-ChildItem -LiteralPath $dir -Recurse -Depth $item.Depth -Filter '*.lnk' -File -ErrorAction SilentlyContinue)
+        } else {
+            $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -File -ErrorAction SilentlyContinue)
+        }
+        foreach ($file in $files) {
+            if (-not $seenLinks.Add($file.FullName)) { continue }
+            try {
+                $lnk = $shell.CreateShortcut($file.FullName)
+                if (-not $lnk.TargetPath) { continue }
+                if ([IO.Path]::GetFullPath($lnk.TargetPath) -ine $exe) { continue }
+                $targets.Add([pscustomobject]@{
+                    Kind      = 'Shortcut'
+                    Target    = $file.FullName
+                    Display   = $file.FullName
+                    Arguments = [string]$lnk.Arguments
+                    RunName   = ''
+                    Command   = ''
+                    Raw       = ''
+                })
+            } catch { }
+        }
+    }
+
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $steamRun = $null
+    try { $steamRun = (Get-ItemProperty -Path $runKey -Name 'Steam' -ErrorAction Stop).Steam } catch { }
+    if ($steamRun) {
+        $raw = [string]$steamRun
+        $cmd = ''
+        $argText = ''
+        if ($raw -match '^\s*"([^"]+)"\s*(.*)$') {
+            $cmd = $Matches[1]
+            $argText = $Matches[2].Trim()
+        } elseif ($raw -match '^\s*(\S+)\s*(.*)$') {
+            $cmd = $Matches[1]
+            $argText = $Matches[2].Trim()
+        }
+        $sameExe = $false
+        try { $sameExe = ($cmd -and ([IO.Path]::GetFullPath($cmd) -ieq $exe)) } catch { }
+        if ($sameExe) {
+            $targets.Add([pscustomobject]@{
+                Kind      = 'Run'
+                Target    = $runKey + '\Steam'
+                Display   = '开机启动项 HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Steam'
+                Arguments = $argText
+                RunName   = 'Steam'
+                Command   = $cmd
+                Raw       = $raw
+            })
+        }
+    }
+
+    return $targets.ToArray()
+}
+
+function Test-WebSocketArgument {
+    param([string]$Arguments)
+    return ([string]$Arguments -match '(?i)(^|\s)-(websocket|tcp)(\s|$)')
+}
+
+function Add-WebSocketArgument {
+    param([string]$Arguments)
+    $text = [string]$Arguments
+    if ($text -match '(?i)(^|\s)-websocket(\s|$)') { return $text }
+    $trimmed = $text.Trim()
+    if ($trimmed.Length -gt 0) { return ($trimmed + ' -websocket') }
+    return '-websocket'
+}
+
+function Remove-WebSocketArgument {
+    param([string]$Arguments)
+    $new = [regex]::Replace([string]$Arguments, '(?i)(?:^|\s)-websocket(?=\s|$)', ' ')
+    return ([regex]::Replace($new, '\s{2,}', ' ').Trim())
+}
+
+function Update-WebSocketLaunchConfig {
+    param([string]$SteamRoot)
+
+    $targets = @(Get-SteamLaunchTargets -SteamRoot $SteamRoot)
+    $result = [pscustomobject]@{
+        Files   = $targets.Count
+        Patched = @()
+        Already = @()
+        Failed  = @()
+    }
+    if ($targets.Count -eq 0) { return $result }
+
+    $dataDir = Join-Path $env:LOCALAPPDATA 'SteamLoginBooster'
+    $snapshotPath = Join-Path $dataDir 'shortcuts-snapshot.json'
+    $backupDir = Join-Path $dataDir 'shortcut-backups'
+
+    $snapshot = $null
+    if (Test-Path -LiteralPath $snapshotPath) {
+        try { $snapshot = Get-Content -Raw -Encoding UTF8 -LiteralPath $snapshotPath | ConvertFrom-Json } catch { $snapshot = $null }
+    }
+    if (-not $snapshot) {
+        $snapshot = [pscustomobject]@{ Created = (Get-Date).ToString('s'); SteamRoot = $SteamRoot; Shortcuts = @(); Run = $null }
+    }
+
+    $snapShortcuts = New-Object System.Collections.Generic.List[object]
+    foreach ($s in @($snapshot.Shortcuts)) {
+        if ($s -and $s.Path) {
+            $snapShortcuts.Add([pscustomobject]@{ Path = [string]$s.Path; Arguments = [string]$s.Arguments })
+        }
+    }
+
+    $patched = New-Object System.Collections.Generic.List[string]
+    $already = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    $shell = New-Object -ComObject WScript.Shell
+
+    foreach ($t in $targets) {
+        if (Test-WebSocketArgument -Arguments $t.Arguments) {
+            $already.Add($t.Display)
+            continue
+        }
+        $newArgs = Add-WebSocketArgument -Arguments $t.Arguments
+        try {
+            if ($t.Kind -eq 'Shortcut') {
+                if (-not ($snapShortcuts | Where-Object { $_.Path -ieq $t.Target })) {
+                    $snapShortcuts.Add([pscustomobject]@{ Path = $t.Target; Arguments = $t.Arguments })
+                }
+                $lnk = $shell.CreateShortcut($t.Target)
+                $lnk.Arguments = $newArgs
+                $lnk.Save()
+            } else {
+                if (-not $snapshot.Run) {
+                    $snapshot.Run = [pscustomobject]@{ Name = $t.RunName; Raw = $t.Raw }
+                }
+                $newRaw = '"' + $t.Command + '"'
+                if ($newArgs) { $newRaw += ' ' + $newArgs }
+                Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $t.RunName -Value $newRaw
+            }
+            $patched.Add($t.Display)
+        } catch {
+            $failed.Add($t.Display + ' (' + $_.Exception.Message + ')')
+        }
+    }
+
+    if ($patched.Count -gt 0) {
+        New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+        if (Test-Path -LiteralPath $snapshotPath) {
+            $backupPath = Join-Path $backupDir ('shortcuts-{0}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+            Copy-Item -LiteralPath $snapshotPath -Destination $backupPath -Force
+        }
+        $snapshot.Shortcuts = $snapShortcuts.ToArray()
+        [IO.File]::WriteAllText($snapshotPath, ($snapshot | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    $result.Patched = $patched.ToArray()
+    $result.Already = $already.ToArray()
+    $result.Failed = $failed.ToArray()
+    return $result
+}
+
+function Restore-WebSocketLaunchConfig {
+    param([string]$SteamRoot)
+
+    $summary = [pscustomobject]@{ Restored = @(); Failed = @() }
+    $targets = @(Get-SteamLaunchTargets -SteamRoot $SteamRoot)
+    if ($targets.Count -eq 0) { return $summary }
+
+    $dataDir = Join-Path $env:LOCALAPPDATA 'SteamLoginBooster'
+    $snapshotPath = Join-Path $dataDir 'shortcuts-snapshot.json'
+    $snapshot = $null
+    if (Test-Path -LiteralPath $snapshotPath) {
+        try { $snapshot = Get-Content -Raw -Encoding UTF8 -LiteralPath $snapshotPath | ConvertFrom-Json } catch { $snapshot = $null }
+    }
+
+    $restored = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    $done = New-Object System.Collections.Generic.List[string]
+    $shell = New-Object -ComObject WScript.Shell
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+    if ($snapshot) {
+        foreach ($s in @($snapshot.Shortcuts)) {
+            if (-not $s -or -not $s.Path) { continue }
+            $t = $targets | Where-Object { $_.Kind -eq 'Shortcut' -and $_.Target -ieq ([string]$s.Path) } | Select-Object -First 1
+            if (-not $t) { continue }
+            try {
+                $lnk = $shell.CreateShortcut($t.Target)
+                $lnk.Arguments = [string]$s.Arguments
+                $lnk.Save()
+                $restored.Add($t.Display)
+                $done.Add($t.Display)
+            } catch {
+                $failed.Add($t.Display + ' (' + $_.Exception.Message + ')')
+                $done.Add($t.Display)
+            }
+        }
+        if ($snapshot.Run -and $snapshot.Run.Raw) {
+            $runTarget = $targets | Where-Object { $_.Kind -eq 'Run' } | Select-Object -First 1
+            if ($runTarget) {
+                try {
+                    Set-ItemProperty -Path $runKey -Name ([string]$snapshot.Run.Name) -Value ([string]$snapshot.Run.Raw)
+                    $restored.Add($runTarget.Display)
+                    $done.Add($runTarget.Display)
+                } catch {
+                    $failed.Add($runTarget.Display + ' (' + $_.Exception.Message + ')')
+                    $done.Add($runTarget.Display)
+                }
+            }
+        }
+    }
+
+    # 没有快照或快照未覆盖时，兜底直接移除 -websocket
+    foreach ($t in $targets) {
+        if ($done -contains $t.Display) { continue }
+        if ([string]$t.Arguments -notmatch '(?i)(^|\s)-websocket(\s|$)') { continue }
+        $newArgs = Remove-WebSocketArgument -Arguments $t.Arguments
+        try {
+            if ($t.Kind -eq 'Shortcut') {
+                $lnk = $shell.CreateShortcut($t.Target)
+                $lnk.Arguments = $newArgs
+                $lnk.Save()
+            } else {
+                $newRaw = '"' + $t.Command + '"'
+                if ($newArgs) { $newRaw += ' ' + $newArgs }
+                Set-ItemProperty -Path $runKey -Name $t.RunName -Value $newRaw
+            }
+            $restored.Add($t.Display)
+            $done.Add($t.Display)
+        } catch {
+            $failed.Add($t.Display + ' (' + $_.Exception.Message + ')')
+        }
+    }
+
+    if ($restored.Count -gt 0 -and $failed.Count -eq 0 -and (Test-Path -LiteralPath $snapshotPath)) {
+        Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction SilentlyContinue
+    }
+
+    $summary.Restored = $restored.ToArray()
+    $summary.Failed = $failed.ToArray()
+    return $summary
+}
+
+function Write-LaunchPatchSummary {
+    param([object]$Info)
+
+    if (-not $Info) { return }
+    foreach ($x in @($Info.Patched)) {
+        if ($x) { Write-Log ('已为 Steam 快捷方式/启动项追加 -websocket: ' + $x) 'OK' }
+    }
+    foreach ($x in @($Info.Already)) {
+        if ($x) { Write-Log ('已包含 -websocket: ' + $x) }
+    }
+    foreach ($x in @($Info.Failed)) {
+        if ($x) { Write-Log ('未能修改（可能需要管理员权限）: ' + $x) 'WARN' }
+    }
+    if ($null -ne $Info.Files -and [int]$Info.Files -eq 0) {
+        Write-Log '未找到 Steam 快捷方式或开机启动项；请手动用 -websocket 参数启动 Steam。' 'WARN'
+    }
+}
+
+function Show-WebSocketDryRun {
+    param([string]$SteamRoot)
+
+    if ($NoWebSocket) { return }
+    Write-Log 'Dry-run：将给以下 Steam 快捷方式/启动项追加 -websocket（若尚未包含）：' 'STEP'
+    $targets = @(Get-SteamLaunchTargets -SteamRoot $SteamRoot)
+    if ($targets.Count -eq 0) {
+        Write-Host '  (未找到 Steam 快捷方式或开机启动项)'
+        return
+    }
+    foreach ($t in $targets) {
+        if (Test-WebSocketArgument -Arguments $t.Arguments) {
+            Write-Host ('  [已包含] ' + $t.Display + ' ' + $t.Arguments)
+        } else {
+            Write-Host ('  [将修改] ' + $t.Display + ' : ' + (Add-WebSocketArgument -Arguments $t.Arguments))
+        }
+    }
+}
+
+function Show-Diagnosis {
+    param(
+        [string]$SteamRoot,
+        [string]$HostsFile = $script:SystemHosts
+    )
 
     Write-Log "Steam 路径: $SteamRoot" 'STEP'
 
@@ -383,6 +723,49 @@ function Show-Diagnosis {
             if ($e.Failed) { $state = 'FAIL' }
             Write-Log ('  {0}  {1,4}s  {2}' -f $e.Time, $e.Seconds, $state)
         }
+    }
+
+    $conn = Get-CmConnectionStats -SteamRoot $SteamRoot
+    if (($conn.UdpChosen + $conn.WsChosen + $conn.UdpTimeouts + $conn.WsTimeouts) -gt 0) {
+        Write-Log ('最近 30 天 CM 连接: 选中 UDP {0} 次（30 秒超时 {1} 次），选中 WebSocket {2} 次（超时 {3} 次）' -f $conn.UdpChosen, $conn.UdpTimeouts, $conn.WsChosen, $conn.WsTimeouts)
+    }
+
+    $launch = @(Get-SteamLaunchTargets -SteamRoot $SteamRoot)
+    if ($launch.Count -gt 0) {
+        $ready = @($launch | Where-Object { Test-WebSocketArgument -Arguments $_.Arguments }).Count
+        if ($ready -ge $launch.Count) {
+            Write-Log ('Steam 快捷方式/启动项: {0}/{1} 已包含 -websocket。' -f $ready, $launch.Count) 'OK'
+        } else {
+            Write-Log ('Steam 快捷方式/启动项: {0}/{1} 已包含 -websocket；未包含的入口在 UDP 不通时会多等 30~60 秒，重新运行本脚本可补齐。' -f $ready, $launch.Count) 'WARN'
+        }
+    } else {
+        Write-Log '未找到 Steam 快捷方式或开机启动项。' 'WARN'
+    }
+
+    $hostsIps = @()
+    if (Test-Path -LiteralPath $HostsFile) { $hostsIps = @(Get-ExistingHostsIps -Path $HostsFile) }
+    if ($hostsIps.Count -eq 0) {
+        Write-Log 'hosts: 未配置 SteamLoginBooster 区块。' 'WARN'
+    } elseif ($hostsIps -contains '127.0.0.1') {
+        Write-Log 'hosts: 应急快速失败模式 (127.0.0.1)。'
+    } else {
+        Write-Log ('hosts: 固定 IP 模式 (' + ($hostsIps -join ', ') + ')')
+    }
+
+    $configPath = Join-Path $SteamRoot 'config\config.vdf'
+    if (Test-Path -LiteralPath $configPath) {
+        try {
+            $configText = [IO.File]::ReadAllText($configPath)
+            $chooserMatch = [regex]::Match($configText, '"AlwaysShowUserChooser"\s+"(-?\d+)"')
+            if ($chooserMatch.Success) {
+                $chooserValue = $chooserMatch.Groups[1].Value
+                if ($chooserValue -eq '0') {
+                    Write-Log 'Steam 账号选择器: 已关闭 (AlwaysShowUserChooser=0)，将自动使用缓存凭据登录。' 'OK'
+                } else {
+                    Write-Log ('Steam 账号选择器: AlwaysShowUserChooser={0}；多账号时每次启动会停在“谁要玩游戏？”等待手动点账号，等待时间会计入启动耗时。关闭方法见 README。' -f $chooserValue) 'WARN'
+                }
+            }
+        } catch { }
     }
 }
 
@@ -429,6 +812,7 @@ function Ensure-Admin {
     $argList.Add('-Force')
     if ($Restore) { $argList.Add('-Restore') }
     if ($FastFail) { $argList.Add('-FastFail') }
+    if ($NoWebSocket) { $argList.Add('-NoWebSocket') }
     if ($SelectionPath) { $argList.Add('-SelectionFile'); $argList.Add('"' + $SelectionPath + '"') }
     if ($Top -ne 3) { $argList.Add('-Top'); $argList.Add([string]$Top) }
     if ($TimeoutMs -ne 4000) { $argList.Add('-TimeoutMs'); $argList.Add([string]$TimeoutMs) }
@@ -627,8 +1011,16 @@ function Restart-SteamAndMeasure {
         $before = (Get-Content -LiteralPath $console).Count
     }
 
-    Write-Log '正在启动 Steam...' 'STEP'
-    Start-Process -FilePath $exe
+    $steamArgs = @()
+    if (-not $NoWebSocket) { $steamArgs += '-websocket' }
+
+    if ($steamArgs.Count -gt 0) {
+        Write-Log ('正在启动 Steam（参数: ' + ($steamArgs -join ' ') + '）...') 'STEP'
+        Start-Process -FilePath $exe -ArgumentList $steamArgs
+    } else {
+        Write-Log '正在启动 Steam...' 'STEP'
+        Start-Process -FilePath $exe
+    }
 
     $deadline = (Get-Date).AddSeconds(240)
     $found = $null
@@ -666,7 +1058,9 @@ if ($Diagnose) {
         Write-Log '未找到 Steam 安装目录，请用 -SteamPath 指定。' 'ERROR'
         exit 2
     }
-    Show-Diagnosis -SteamRoot $steamRoot
+    $diagHosts = $script:SystemHosts
+    if ($HostsPath) { $diagHosts = $HostsPath }
+    Show-Diagnosis -SteamRoot $steamRoot -HostsFile $diagHosts
     exit 0
 }
 
@@ -676,12 +1070,22 @@ if ($Restore) {
 
     if ($DryRun) {
         Write-Log "将移除 hosts 中的 SteamLoginBooster 区块: $targetHosts"
+        Write-Log '将还原 Steam 快捷方式/开机启动项中的 -websocket 参数（如有）。'
         exit 0
+    }
+
+    $restoreSteamRoot = Find-SteamPath -Override $SteamPath
+
+    # 先还原当前用户可写的快捷方式/启动项；需要管理员权限的项会在提权子进程中再次尝试
+    if ($restoreSteamRoot) {
+        $launchRestore = Restore-WebSocketLaunchConfig -SteamRoot $restoreSteamRoot
+        foreach ($x in @($launchRestore.Restored)) { if ($x) { Write-Log ('已还原启动参数: ' + $x) 'OK' } }
+        foreach ($x in @($launchRestore.Failed)) { if ($x) { Write-Log ('暂未还原（需要管理员权限）: ' + $x) 'WARN' } }
     }
 
     $elevated = Ensure-Admin
     if ($elevated) {
-        # 已由提权子进程完成还原
+        # 已由提权子进程完成还原（hosts + 需要管理员权限的快捷方式/启动项）
         exit 0
     }
 
@@ -693,7 +1097,12 @@ if ($Restore) {
     Backup-Hosts -Path $targetHosts | Out-Null
     Remove-HostsBlock -Path $targetHosts
     Clear-DnsCache
-    Write-Log '已移除 hosts 中的固定解析，恢复为普通 DNS。重启 Steam 后生效。' 'OK'
+    if ($restoreSteamRoot) {
+        $launchRestore = Restore-WebSocketLaunchConfig -SteamRoot $restoreSteamRoot
+        foreach ($x in @($launchRestore.Restored)) { if ($x) { Write-Log ('已还原启动参数: ' + $x) 'OK' } }
+        foreach ($x in @($launchRestore.Failed)) { if ($x) { Write-Log ('还原失败: ' + $x) 'WARN' } }
+    }
+    Write-Log '已移除 hosts 中的固定解析并还原 Steam 启动参数，重启 Steam 后生效。' 'OK'
     exit 0
 }
 
@@ -721,7 +1130,7 @@ if ($SelectionFile) {
         Write-Log "选择文件不存在: $SelectionFile" 'ERROR'
         exit 2
     }
-    $selection = Get-Content -Raw -LiteralPath $SelectionFile | ConvertFrom-Json
+    $selection = Get-Content -Raw -Encoding UTF8 -LiteralPath $SelectionFile | ConvertFrom-Json
     $selectedIps = @($selection.Ips)
     if ($selectedIps.Count -eq 0) {
         Write-Log '选择文件中没有可用 IP。' 'ERROR'
@@ -733,8 +1142,22 @@ if ($SelectionFile) {
         $applied = Apply-HostsWithVerification -Path $targetHosts -Ips $selectedIps -Timeout $TimeoutMs
     }
 
+    $launchInfo = $null
+    if ($applied.Ok -and -not $NoWebSocket) {
+        $launchInfo = Update-WebSocketLaunchConfig -SteamRoot $steamRoot
+    }
+    $wsObj = $null
+    if ($launchInfo) {
+        $wsObj = @{
+            Files   = $launchInfo.Files
+            Patched = @($launchInfo.Patched)
+            Already = @($launchInfo.Already)
+            Failed  = @($launchInfo.Failed)
+        }
+    }
+
     $resultPath = Join-Path (Get-DataDir) 'apply-result.json'
-    $resultObj = @{ Ok = $applied.Ok; Ips = @($applied.Ips); Backup = $applied.Backup } | ConvertTo-Json
+    $resultObj = @{ Ok = $applied.Ok; Ips = @($applied.Ips); Backup = $applied.Backup; WebSocket = $wsObj } | ConvertTo-Json -Depth 5
     [IO.File]::WriteAllText($resultPath, $resultObj, (New-Object System.Text.UTF8Encoding($false)))
 
     if ($applied.Ok) {
@@ -754,10 +1177,15 @@ if ($FastFail) {
         Write-Host $script:MarkerBegin
         Write-Host '127.0.0.1 api.steampowered.com'
         Write-Host $script:MarkerEnd
+        Show-WebSocketDryRun -SteamRoot $steamRoot
         exit 0
     }
 
-    Confirm-Action '即将把 hosts 改为应急快速失败模式（会先备份）。继续？'
+    if ($NoWebSocket) {
+        Confirm-Action '即将把 hosts 改为应急快速失败模式（会先备份）。继续？'
+    } else {
+        Confirm-Action '即将把 hosts 改为应急快速失败模式，并给 Steam 快捷方式/开机启动项追加 -websocket（均会先备份）。继续？'
+    }
 
     $selectionDir = Get-DataDir
     $selectionPath = Join-Path $selectionDir 'selection.json'
@@ -771,9 +1199,10 @@ if ($FastFail) {
     if ($elevated) {
         $resultPath = Join-Path (Get-DataDir) 'apply-result.json'
         if (Test-Path -LiteralPath $resultPath) {
-            $applyResult = Get-Content -Raw -LiteralPath $resultPath | ConvertFrom-Json
+            $applyResult = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultPath | ConvertFrom-Json
             $applyOk = [bool]$applyResult.Ok
             $backupPath = $applyResult.Backup
+            Write-LaunchPatchSummary -Info $applyResult.WebSocket
         } else {
             Write-Log '提权进程未返回结果文件。' 'ERROR'
         }
@@ -781,6 +1210,9 @@ if ($FastFail) {
         $applied = Apply-FastFailHosts -Path $targetHosts
         $applyOk = $applied.Ok
         $backupPath = $applied.Backup
+        if ($applyOk -and -not $NoWebSocket) {
+            Write-LaunchPatchSummary -Info (Update-WebSocketLaunchConfig -SteamRoot $steamRoot)
+        }
     }
 
     if (-not $applyOk) {
@@ -794,8 +1226,10 @@ if ($FastFail) {
         } else {
             Restart-SteamAndMeasure -SteamRoot $steamRoot
         }
-    } else {
+    } elseif ($NoWebSocket) {
         Write-Log '配置已生效。请手动重启 Steam；登录时会跳过约 80 秒的 CM 列表等待。' 'OK'
+    } else {
+        Write-Log '配置已生效。请通过桌面/开始菜单快捷方式重启 Steam；已强制 WebSocket，避免 UDP 30 秒超时。' 'OK'
     }
 
     if ($backupPath) { Write-Log "hosts 备份: $backupPath" }
@@ -880,10 +1314,15 @@ if ($DryRun) {
         Write-Host "$item api.steampowered.com"
     }
     Write-Host $script:MarkerEnd
+    Show-WebSocketDryRun -SteamRoot $steamRoot
     exit 0
 }
 
-Confirm-Action "即将修改 hosts（会先备份）。继续？"
+if ($NoWebSocket) {
+    Confirm-Action "即将修改 hosts（会先备份）。继续？"
+} else {
+    Confirm-Action "即将修改 hosts，并给 Steam 快捷方式/开机启动项追加 -websocket（均会先备份）。继续？"
+}
 
 $selectionDir = Get-DataDir
 $selectionPath = Join-Path $selectionDir 'selection.json'
@@ -897,10 +1336,11 @@ $applyOk = $false
 if ($elevated) {
     $resultPath = Join-Path (Get-DataDir) 'apply-result.json'
     if (Test-Path -LiteralPath $resultPath) {
-        $applyResult = Get-Content -Raw -LiteralPath $resultPath | ConvertFrom-Json
+        $applyResult = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultPath | ConvertFrom-Json
         $applyOk = [bool]$applyResult.Ok
         $selectedIps = @($applyResult.Ips)
         $backupPath = $applyResult.Backup
+        Write-LaunchPatchSummary -Info $applyResult.WebSocket
     } else {
         Write-Log '提权进程未返回结果文件。' 'ERROR'
     }
@@ -909,6 +1349,9 @@ if ($elevated) {
     $applyOk = $applied.Ok
     $selectedIps = @($applied.Ips)
     $backupPath = $applied.Backup
+    if ($applyOk -and -not $NoWebSocket) {
+        Write-LaunchPatchSummary -Info (Update-WebSocketLaunchConfig -SteamRoot $steamRoot)
+    }
 }
 
 if (-not $applyOk -or $selectedIps.Count -eq 0) {
@@ -937,8 +1380,10 @@ if ($RestartSteam) {
     } else {
         Restart-SteamAndMeasure -SteamRoot $steamRoot
     }
-} else {
+} elseif ($NoWebSocket) {
     Write-Log '配置已生效。重启 Steam 后，下一次登录会直接使用固定 IP。' 'OK'
+} else {
+    Write-Log '配置已生效。通过桌面/开始菜单快捷方式（已带 -websocket）重启 Steam，会跳过 UDP 30 秒超时并直接使用 WebSocket 登录。' 'OK'
 }
 
 if ($backupPath) {

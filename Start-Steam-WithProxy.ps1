@@ -7,6 +7,7 @@
     临时启用 Windows 的 IE/WinINet 系统代理，启动 Steam，等启动完成后再还原代理设置。
 
     适用于本机已有 HTTP 代理（如 v2rayN / xray 的 127.0.0.1:10808）的情况。
+    重启 Steam 时默认追加 -websocket，避免 Steam 选到不通的 UDP CM 后每次等 30 秒。
     不修改 hosts，不修改 Steam 安装目录、存档或账号数据。
 
 .PARAMETER Proxy
@@ -23,6 +24,9 @@
 
 .PARAMETER RestoreProxy
     只还原上一次保存的系统代理设置，不启动 Steam。
+
+.PARAMETER NoWebSocket
+    重启 Steam 时不追加 -websocket 参数。
 
 .PARAMETER Force
     跳过交互确认。
@@ -46,11 +50,12 @@ param(
     [int]$TimeoutSec = 180,
     [switch]$KeepProxy,
     [switch]$RestoreProxy,
+    [switch]$NoWebSocket,
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
 $script:LogFile = $null
 $script:SnapshotPath = $null
 
@@ -298,8 +303,16 @@ function Restart-SteamAndMeasure {
     $beforeConn = 0
     if (Test-Path -LiteralPath $conn) { $beforeConn = (Get-Content -LiteralPath $conn).Count }
 
+    $steamArgs = @()
+    if (-not $NoWebSocket) { $steamArgs += '-websocket' }
+
     Write-Log '正在启动 Steam...' 'STEP'
-    Start-Process -FilePath $exe
+    if ($steamArgs.Count -gt 0) {
+        Write-Log ('启动参数: ' + ($steamArgs -join ' '))
+        Start-Process -FilePath $exe -ArgumentList $steamArgs
+    } else {
+        Start-Process -FilePath $exe
+    }
 
     $found = $null
     $deadline = (Get-Date).AddSeconds($Timeout)
@@ -348,7 +361,7 @@ if ($RestoreProxy) {
         Write-Log "未找到代理备份文件: $script:SnapshotPath" 'ERROR'
         exit 2
     }
-    $snapshot = Get-Content -Raw -LiteralPath $script:SnapshotPath | ConvertFrom-Json
+    $snapshot = Get-Content -Raw -Encoding UTF8 -LiteralPath $script:SnapshotPath | ConvertFrom-Json
     Restore-SystemProxy -Snapshot $snapshot
     exit 0
 }
