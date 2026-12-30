@@ -4,8 +4,11 @@ const state = {
   snapshot: null,
   probe: null,
   busy: false,
+  busyAction: null,
+  busyLabel: "",
   logLines: [],
   diagUpdatedAt: "",
+  lastRestart: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -54,10 +57,7 @@ function renderEventLog() {
     return;
   }
   box.innerHTML = state.logLines
-    .map(
-      (l) =>
-        `<div class="ln-${esc(l.level)}">[${esc(l.time)}] ${esc(l.text)}</div>`
-    )
+    .map((l) => `<div class="ln-${esc(l.level)}">[${esc(l.time)}] ${esc(l.text)}</div>`)
     .join("");
   box.scrollTop = box.scrollHeight;
 }
@@ -110,168 +110,403 @@ function confirmDialog(title, message, confirmLabel = "确认") {
   });
 }
 
-function setBusy(busy) {
-  state.busy = busy;
-  const ids = [
-    "btnProbe",
-    "btnApplyFailFast",
-    "btnRestore",
-    "btnRestart",
-    "btnRefresh",
-  ];
-  for (const id of ids) {
-    const b = $(id);
-    if (b) b.disabled = busy;
-  }
-  const fixed = $("btnApplyFixed");
-  if (fixed) {
-    fixed.disabled = busy || !(state.probe && state.probe.selected.length > 0);
-  }
-  const ws = $("chkWs");
-  if (ws) ws.disabled = busy;
-}
+// ---------------------------------------------------------------------------
+// 状态分析
+// ---------------------------------------------------------------------------
 
-async function runWithBusy(btn, busyLabel, fn) {
-  if (state.busy) return;
-  setBusy(true);
-  if (btn) btn.innerHTML = `<span class="spinner"></span> ${esc(busyLabel)}`;
-  try {
-    await fn();
-  } catch (e) {
-    const msg = errText(e);
-    toast(msg, "err", 6500);
-    addLog("err", msg);
-  } finally {
-    if (btn && btn.dataset.label) btn.innerHTML = btn.dataset.label;
-    setBusy(false);
-    renderAll();
+function analyze(s) {
+  if (!s) {
+    return {
+      total: 0,
+      wsAll: false,
+      isFastFail: false,
+      isFixed: false,
+      cmCleared: false,
+      fully: false,
+      fixedDone: false,
+      done: false,
+      anyConfigured: false,
+    };
   }
+  const total = (s.targets || []).length;
+  const wsAll = total > 0 && s.wsReady === total;
+  const isFastFail = s.hostsMode === "failfast";
+  const isFixed = s.hostsMode === "fixed";
+  const cmCleared = !!s.cmCacheCleared;
+  const fully = isFastFail && wsAll && cmCleared;
+  const fixedDone = isFixed && wsAll;
+  const anyConfigured = s.hostsMode !== "none" || s.wsReady > 0 || cmCleared;
+  return {
+    total,
+    wsAll,
+    isFastFail,
+    isFixed,
+    cmCleared,
+    fully,
+    fixedDone,
+    done: fully || fixedDone,
+    anyConfigured,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// 状态总览
+// 渲染：顶栏 / 状态横幅
 // ---------------------------------------------------------------------------
 
-function statCard(title, value, dotClass, detail) {
-  return `
-    <div class="stat">
-      <div class="k"><span>${esc(title)}</span></div>
-      <div class="v"><span class="dot ${esc(dotClass)}"></span>${value}</div>
-      <div class="d">${detail}</div>
+function renderHeader() {
+  const s = state.snapshot;
+  if (!s) return;
+  $("version").textContent = `v${s.version}`;
+  const admin = $("adminPill");
+  admin.textContent = s.isAdmin ? "管理员模式" : "标准权限（需要时会弹出授权）";
+  admin.classList.toggle("ok", s.isAdmin);
+}
+
+function renderBanner(info) {
+  const s = state.snapshot;
+  const root = $("statusBanner");
+  let cls, icon, title, desc;
+
+  if (!s) {
+    cls = "info";
+    icon = "⏳";
+    title = "正在读取状态…";
+    desc = "请稍候，马上就好。";
+  } else if (!s.steamRoot) {
+    cls = "err";
+    icon = "⚠️";
+    title = "没有找到 Steam";
+    desc =
+      "请确认这台电脑已安装 Steam（能在桌面或开始菜单找到 Steam 图标），然后点右上角“刷新状态”。";
+  } else if (info.fully) {
+    cls = "ok";
+    icon = "✅";
+    title = "加速已开启，一切就绪";
+    desc =
+      "现在启动 Steam 和切换账号都会直接走快速通道。直接点第 3 步的“重启 Steam 并测速”，或者自己打开 Steam 切换一次账号试试。";
+  } else if (info.fixedDone) {
+    cls = "ok";
+    icon = "✅";
+    title = "已启用固定 IP 加速";
+    desc =
+      "当前是固定 IP 模式。如果切换账号时仍要等 30 秒，建议在第 2 步点一下“改用一键加速（Fast-Fail）”。";
+  } else if (info.anyConfigured) {
+    const miss = [];
+    if (!info.isFastFail) miss.push("快速通道规则（hosts）");
+    if (!info.wsAll) miss.push("启动参数 -websocket");
+    if (!info.cmCleared) miss.push("切换账号加速（UDP 缓存）");
+    cls = "warn";
+    icon = "⚠️";
+    title = "还差一步：加速还没完整开启";
+    desc = `还缺少：${miss.join("、")}。点第 2 步的按钮可以一键补齐（会自动备份，随时可恢复）。`;
+  } else {
+    cls = "info";
+    icon = "🚀";
+    title = "Steam 还没有加速";
+    desc =
+      "按下面 3 步操作：第 1 步自动检查，第 2 步点一下“立即一键加速”，第 3 步重启 Steam 验证。全程约 1 分钟，所有修改都会先备份。";
+  }
+
+  root.className = `banner ${cls}`;
+  root.innerHTML = `
+    <div class="b-icon">${icon}</div>
+    <div>
+      <p class="b-title">${esc(title)}</p>
+      <p class="b-desc">${esc(desc)}</p>
     </div>`;
 }
 
-function renderStats() {
+// ---------------------------------------------------------------------------
+// 渲染：第 1 步 检查状态
+// ---------------------------------------------------------------------------
+
+function checkItem(cls, icon, title, value) {
+  return `
+    <div class="check-item">
+      <div class="c-icon ${cls}">${icon}</div>
+      <div class="c-main">
+        <div class="c-title">${esc(title)}</div>
+        <div class="c-value">${esc(value)}</div>
+      </div>
+    </div>`;
+}
+
+function renderStep1(info) {
   const s = state.snapshot;
-  const root = $("stats");
+  const card = $("step1");
+  const body = $("step1Body");
+  const stateEl = $("step1State");
   if (!s) {
-    root.innerHTML = "";
+    body.innerHTML = "";
     return;
   }
 
-  $("version").textContent = `v${s.version}`;
-  const admin = $("adminPill");
-  admin.textContent = s.isAdmin ? "管理员模式" : "标准权限（操作时请求 UAC）";
-  admin.classList.toggle("ok", s.isAdmin);
+  const items = [];
 
-  // 1. Steam
-  const steamDetail = s.steamRoot
-    ? `${esc(s.steamRoot)} · ${s.steamRunning ? "运行中" : "未运行"}`
-    : "未找到 steam.exe，请确认已安装 Steam";
-  const cardSteam = statCard(
-    "Steam",
-    s.steamRoot ? "已找到" : "未找到",
-    s.steamRoot ? "ok" : "err",
-    steamDetail
-  );
-
-  // 2. hosts
-  let hostsVal, hostsDot, hostsDetail;
-  if (s.hostsMode === "fixed") {
-    hostsVal = "固定 IP";
-    hostsDot = "ok";
-    hostsDetail = esc(s.hostsIps.join(", "));
-  } else if (s.hostsMode === "failfast") {
-    hostsVal = "应急 Fast-Fail";
-    hostsDot = "warn";
-    hostsDetail = "api.steampowered.com → 127.0.0.1";
+  if (s.steamRoot) {
+    items.push(
+      checkItem(
+        "ok",
+        "✓",
+        "Steam 已找到",
+        `${s.steamRoot}${s.steamRunning ? " · 正在运行" : " · 未运行"}`
+      )
+    );
   } else {
-    hostsVal = "未配置";
-    hostsDot = "warn";
-    hostsDetail = "使用普通 DNS 解析";
+    items.push(checkItem("err", "✗", "没有找到 Steam", "请确认这台电脑已安装 Steam"));
   }
-  const cardHosts = statCard("hosts 规则", hostsVal, hostsDot, hostsDetail);
 
-  // 3. -websocket
-  const total = s.targets.length;
-  const wsDot = total > 0 && s.wsReady === total ? "ok" : "warn";
-  const wsDetail =
-    total > 0
-      ? s.targets
-          .map((t) =>
-            t.hasWebsocket
-              ? `<span class="ok-text">✓</span> ${esc(t.kind === "run" ? "开机启动项" : "快捷方式")}`
-              : `<span class="warn-text">✗</span> ${esc(t.kind === "run" ? "开机启动项" : "快捷方式")}`
-          )
-          .join(" · ")
-      : "未找到 Steam 快捷方式或开机启动项";
-  const cardWs = statCard(
-    "-websocket 启动参数",
-    `${s.wsReady}/${total} 入口已覆盖`,
-    wsDot,
-    wsDetail
-  );
-
-  // 4. 账号选择器
-  let chooserVal, chooserDot, chooserDetail;
-  if (s.chooser === null || s.chooser === undefined) {
-    chooserVal = "未检测到";
-    chooserDot = "warn";
-    chooserDetail = "config.vdf 中没有 AlwaysShowUserChooser 字段";
-  } else if (s.chooser === 0) {
-    chooserVal = "已关闭";
-    chooserDot = "ok";
-    chooserDetail = "将自动使用缓存凭据登录";
+  if (s.hostsMode === "failfast") {
+    items.push(
+      checkItem(
+        "ok",
+        "✓",
+        "快速通道规则（hosts）",
+        "已开启（Fast-Fail：api.steampowered.com → 127.0.0.1）"
+      )
+    );
+  } else if (s.hostsMode === "fixed") {
+    items.push(
+      checkItem("ok", "✓", "网络规则（hosts）", `固定 IP 模式：${(s.hostsIps || []).join(", ")}`)
+    );
   } else {
-    chooserVal = `仍开启 (${s.chooser})`;
-    chooserDot = "warn";
-    chooserDetail = "多账号时每次启动会停在“谁要玩游戏？”窗口，关闭方法见 README";
+    items.push(checkItem("warn", "!", "快速通道规则（hosts）", "未设置，第 2 步会自动开启"));
   }
-  const cardChooser = statCard("账号选择器", chooserVal, chooserDot, chooserDetail);
 
-  // 5. 启动耗时
-  let startVal, startDot, startDetail;
-  if (s.startup.exists && s.startup.values.length > 0) {
-    startVal = `${s.startup.median} s`;
-    startDot = s.startup.median < 10 ? "ok" : "warn";
-    startDetail = `最近 ${s.startup.values.length} 次 · 最大 ${s.startup.max} s · ≥30s ${s.startup.slow} 次`;
+  if (info.total > 0 && info.wsAll) {
+    items.push(
+      checkItem(
+        "ok",
+        "✓",
+        "Steam 启动参数 -websocket",
+        `${s.wsReady}/${info.total} 个入口已设置（快捷方式 + 开机启动项）`
+      )
+    );
+  } else if (info.total > 0) {
+    items.push(
+      checkItem(
+        "warn",
+        "!",
+        "Steam 启动参数 -websocket",
+        `只有 ${s.wsReady}/${info.total} 个入口已设置，第 2 步会自动补齐`
+      )
+    );
   } else {
-    startVal = "暂无记录";
-    startDot = "warn";
-    startDetail = "未找到 console_log.txt 中的启动耗时";
+    items.push(
+      checkItem(
+        "warn",
+        "!",
+        "Steam 启动参数 -websocket",
+        "没有找到桌面 / 开始菜单的 Steam 快捷方式，也没有开机启动项；第 2 步无法自动加参数"
+      )
+    );
   }
-  const cardStart = statCard("启动耗时中位数", startVal, startDot, startDetail);
 
-  root.innerHTML = cardSteam + cardHosts + cardWs + cardChooser + cardStart;
+  if (info.cmCleared) {
+    items.push(
+      checkItem(
+        "ok",
+        "✓",
+        "切换账号加速（UDP 缓存已清空）",
+        "已开启：重连 / 切换账号会直接走 WebSocket，不用等 30 秒"
+      )
+    );
+  } else {
+    items.push(
+      checkItem(
+        "warn",
+        "!",
+        "切换账号加速（UDP 缓存已清空）",
+        "未开启：切换账号仍可能随机走 UDP 并等 30 秒，第 2 步会自动开启"
+      )
+    );
+  }
+
+  if (s.chooser === 0) {
+    items.push(
+      checkItem("ok", "✓", "Steam 账号选择窗口", "已关闭：启动时会自动登录上次使用的账号")
+    );
+  } else if (s.chooser === null || s.chooser === undefined) {
+    items.push(
+      checkItem(
+        "warn",
+        "!",
+        "Steam 账号选择窗口",
+        "未检测到该设置；多账号时每次启动可能会停在选择窗口等待点击"
+      )
+    );
+  } else {
+    items.push(
+      checkItem(
+        "warn",
+        "!",
+        "Steam 账号选择窗口",
+        `仍开启：多账号时每次启动会停在“谁要玩游戏？”等你点击。可在 Steam 设置 → 账户 中取消勾选“每次启动 Steam 时询问要使用哪个账户”`
+      )
+    );
+  }
+
+  body.innerHTML = items.join("");
+
+  if (s.steamRoot) {
+    stateEl.className = "step-state ok";
+    stateEl.textContent = "已检查 ✓";
+    card.className = "step-card done";
+  } else {
+    stateEl.className = "step-state warn";
+    stateEl.textContent = "需要处理";
+    card.className = "step-card active";
+  }
 }
 
 // ---------------------------------------------------------------------------
-// 线路测试
+// 渲染：第 2 步 开启加速
+// ---------------------------------------------------------------------------
+
+function btnWithBusy(act, html) {
+  if (state.busy && state.busyAction === act) {
+    return `<span class="spinner"></span> ${esc(state.busyLabel)}`;
+  }
+  return html;
+}
+
+function renderStep2(info) {
+  const s = state.snapshot;
+  const card = $("step2");
+  const desc = $("step2Desc");
+  const actions = $("step2Actions");
+  const hint = $("step2Hint");
+  const stateEl = $("step2State");
+  if (!s) {
+    actions.innerHTML = "";
+    return;
+  }
+
+  const dis = state.busy ? "disabled" : "";
+  const quickfixLabel = btnWithBusy("quickfix", "立即一键加速");
+  const quickfixLabelSmall = btnWithBusy("quickfix", "重新应用加速设置");
+  const restoreBtn = `<button class="btn ghost" data-act="restore" ${dis}>${btnWithBusy(
+    "restore",
+    "恢复原状"
+  )}</button>`;
+
+  if (!s.steamRoot) {
+    stateEl.className = "step-state warn";
+    stateEl.textContent = "等待中";
+    desc.textContent = "先确认电脑上安装了 Steam（见第 1 步），再回来开启加速。";
+    actions.innerHTML = "";
+    hint.textContent = "";
+    card.className = "step-card";
+    return;
+  }
+
+  if (info.fully) {
+    stateEl.className = "step-state ok";
+    stateEl.textContent = "已完成 ✓";
+    desc.textContent =
+      "加速已经开启：网络规则、启动参数和切换账号加速都已设置好，不需要重复操作。如果以后换了快捷方式或怀疑失效了，可以点“重新应用加速设置”修复。";
+    actions.innerHTML = `<button class="btn" data-act="quickfix" ${dis}>${quickfixLabelSmall}</button>${restoreBtn}`;
+    hint.textContent =
+      "“恢复原状”会移除 hosts 规则、还原快捷方式参数，并把 UDP CM 缓存还原（都会先自动备份）。";
+    card.className = "step-card done";
+    return;
+  }
+
+  card.className = "step-card active";
+  stateEl.className = "step-state info";
+  stateEl.textContent = "当前步骤";
+
+  if (info.fixedDone) {
+    desc.textContent =
+      "当前是固定 IP 模式，适合 Steam 联网接口能正常访问的网络。如果你经常在 Steam 里切换账号、切换后要等 30 秒，建议改用一键加速（Fast-Fail）。";
+    actions.innerHTML = `<button class="btn primary big" data-act="quickfix" ${dis}>${btnWithBusy(
+      "quickfix",
+      "改用一键加速（推荐）"
+    )}</button>${restoreBtn}`;
+    hint.textContent =
+      "会先把 hosts 改为一键加速（Fast-Fail），同时补齐 -websocket 并清空 UDP 缓存；修改前都会自动备份。";
+    return;
+  }
+
+  desc.textContent = info.anyConfigured
+    ? "检测到已经设置了一部分，但还没有完整开启。点下面的大按钮会自动补齐缺少的部分，所有修改都会先备份，不用担心。"
+    : "不需要懂技术：点一下下面的大按钮，应用会自动完成 3 件事——① 让 Steam 启动时不再卡在联网检查；② 给 Steam 图标加上 -websocket 快速通道参数；③ 让切换账号 / 重连也直接走快速通道。所有修改都会先自动备份，可以随时点“恢复原状”撤销。";
+
+  actions.innerHTML = `<button class="btn primary big" data-act="quickfix" ${dis}>${quickfixLabel}</button>${
+    info.anyConfigured ? restoreBtn : ""
+  }`;
+
+  hint.textContent =
+    "点击后会弹出一次系统确认框（UAC，问你是否允许修改），点“是”即可。" +
+    (s.steamRunning ? "（Steam 正开着，应用时会自动关闭 Steam，完成后到第 3 步重新启动。）" : "");
+}
+
+// ---------------------------------------------------------------------------
+// 渲染：第 3 步 重启验证
+// ---------------------------------------------------------------------------
+
+function renderStep3(info) {
+  const s = state.snapshot;
+  const card = $("step3");
+  const stateEl = $("step3State");
+  const result = $("lastResult");
+  if (!s) {
+    result.innerHTML = "";
+    return;
+  }
+
+  if (state.lastRestart) {
+    const sec = state.lastRestart.seconds;
+    const good = sec < 10;
+    stateEl.className = `step-state ${good ? "ok" : "warn"}`;
+    stateEl.textContent = `本次 ${sec.toFixed(2)} 秒`;
+    result.innerHTML = `
+      <div class="result-box ok">
+        <div><span class="r-big">${esc(sec.toFixed(2))} 秒</span>本次 Steam 启动耗时${
+          good ? "，很快！" : "，仍然偏慢，可以稍等再测一次，或展开下方“详细诊断”看看原因。"
+        }</div>
+        <div class="muted small" style="margin-top:4px">
+          记录于 ${esc(state.lastRestart.at)} · 现在可以打开 Steam，点右下角头像 → 切换账户，选择另一个账号试试，应该几秒内就能进入。
+        </div>
+      </div>`;
+  } else if (s.startup && s.startup.exists && s.startup.values.length > 0) {
+    const good = s.startup.median < 10;
+    stateEl.className = `step-state ${good ? "ok" : "warn"}`;
+    stateEl.textContent = `最近中位数 ${s.startup.median} 秒`;
+    result.innerHTML = `
+      <div class="result-box">
+        历史启动耗时（最近 ${esc(s.startup.values.length)} 次）：中位数 <b>${esc(
+          s.startup.median
+        )} 秒</b>，最大 ${esc(s.startup.max)} 秒，≥30 秒 ${esc(s.startup.slow)} 次。
+        点击上方“重启 Steam 并测速”可以测这一次的启动耗时。
+      </div>`;
+  } else {
+    stateEl.className = "step-state";
+    stateEl.textContent = "尚未测试";
+    result.innerHTML = `<div class="result-box">还没有启动耗时记录。点击上方“重启 Steam 并测速”，完成后这里会显示本次耗时。</div>`;
+  }
+
+  card.className = info.done ? "step-card active" : "step-card";
+}
+
+// ---------------------------------------------------------------------------
+// 渲染：线路测试（高级）
 // ---------------------------------------------------------------------------
 
 function renderProbe() {
   const box = $("probeArea");
-  const p = state.probe;
   const btnFixed = $("btnApplyFixed");
   const hint = $("applyHint");
+  const p = state.probe;
   if (btnFixed) {
-    btnFixed.disabled = state.busy || !(p && p.selected && p.selected.length > 0);
+    btnFixed.disabled =
+      state.busy || !(p && p.selected && p.selected.length > 0);
   }
 
   if (!p) {
     box.innerHTML =
       '<div class="probe-empty">点击右上角“测试 API 可达性”：将同时使用系统 DNS、公共 DNS 与 DoH 收集候选 IP，并验证 HTTPS 接口是否返回有效的 CM 列表。</div>';
-    if (hint) hint.textContent = "先测试线路，或直接启用 Fast-Fail。";
+    if (hint) hint.textContent = "";
     return;
   }
 
@@ -311,16 +546,12 @@ function renderProbe() {
               let badge;
               if (isSel) badge = '<span class="tag info">已选用</span>';
               else if (isStable) badge = '<span class="tag ok">稳定</span>';
-              else if (r.ok)
-                badge = '<span class="tag warn">初测通过 · 复测不稳定</span>';
+              else if (r.ok) badge = '<span class="tag warn">初测通过 · 复测不稳定</span>';
               else badge = '<span class="tag bad">不可用</span>';
-              const detail =
-                !r.ok && r.error
-                  ? `<div class="muted small">${esc(r.error)}</div>`
-                  : "";
+              const detail = !r.ok && r.error ? `<div class="muted small">${esc(r.error)}</div>` : "";
               return `<tr class="${cls}">
                 <td>${esc(r.ip)}${detail}</td>
-                <td>${r.ok ? `${esc(r.ms)} ms` : `${esc(r.ms)} ms`}</td>
+                <td>${esc(r.ms)} ms</td>
                 <td>${again}</td>
                 <td>${badge}</td>
               </tr>`;
@@ -338,7 +569,7 @@ function renderProbe() {
     if (p.selected && p.selected.length > 0) {
       hint.textContent = `将写入 hosts: ${p.selected.join(", ")} → api.steampowered.com`;
     } else if (!isFixed) {
-      hint.textContent = "没有可用的固定 IP，建议使用“启用应急 Fast-Fail”。";
+      hint.textContent = "没有可用的固定 IP，建议直接使用页面顶部的“一键加速（Fast-Fail）”。";
     } else {
       hint.textContent = "";
     }
@@ -346,7 +577,7 @@ function renderProbe() {
 }
 
 // ---------------------------------------------------------------------------
-// 诊断信息
+// 渲染：详细诊断（高级）
 // ---------------------------------------------------------------------------
 
 function renderDiagnosis() {
@@ -359,7 +590,6 @@ function renderDiagnosis() {
 
   const sections = [];
 
-  // 启动耗时
   if (s.startup.exists && s.startup.values.length > 0) {
     sections.push(`
       <div class="diag-section">
@@ -382,15 +612,12 @@ function renderDiagnosis() {
       </div>`);
   }
 
-  // CM 列表请求
   if (s.cm && s.cm.total > 0) {
     const events = (s.cm.events || [])
       .map(
         (e) =>
           `<tr><td>${esc(e.time)}</td><td>${esc(e.seconds)}s</td><td>${
-            e.failed
-              ? '<span class="tag bad">FAIL</span>'
-              : '<span class="tag ok">OK</span>'
+            e.failed ? '<span class="tag bad">FAIL</span>' : '<span class="tag ok">OK</span>'
           }</td></tr>`
       )
       .join("");
@@ -414,13 +641,9 @@ function renderDiagnosis() {
       </div>`);
   }
 
-  // CM 连接统计
   const c = s.conn || {};
   const connTotal =
-    (c.udpChosen || 0) +
-    (c.wsChosen || 0) +
-    (c.udpTimeouts || 0) +
-    (c.wsTimeouts || 0);
+    (c.udpChosen || 0) + (c.wsChosen || 0) + (c.udpTimeouts || 0) + (c.wsTimeouts || 0);
   if (connTotal > 0) {
     sections.push(`
       <div class="diag-section">
@@ -429,11 +652,10 @@ function renderDiagnosis() {
           <span class="kpi">选中 UDP <b>${esc(c.udpChosen)}</b> 次（30 秒超时 <b>${esc(c.udpTimeouts)}</b> 次）</span>
           <span class="kpi">选中 WebSocket <b>${esc(c.wsChosen)}</b> 次（超时 <b>${esc(c.wsTimeouts)}</b> 次）</span>
         </div>
-        <div class="muted small">选到 UDP 且本机 UDP 27017 不通时，每个地址会多等约 30 秒；加 <code>-websocket</code> 可跳过。</div>
+        <div class="muted small">选到 UDP 且本机 UDP 27017 不通时，每个地址会多等约 30 秒；加 <code>-websocket</code> 或清空 UDP 缓存可跳过。</div>
       </div>`);
   }
 
-  // 启动入口
   const targets = s.targets || [];
   sections.push(`
     <div class="diag-section">
@@ -461,7 +683,6 @@ function renderDiagnosis() {
       }
     </div>`);
 
-  // hosts / DNS 解析 / 账号选择器 / 说明
   const resolved = (s.apiResolution || []).length
     ? s.apiResolution.map((ip) => `<span class="chip">${esc(ip)}</span>`).join("")
     : '<span class="muted small">解析失败或为空</span>';
@@ -493,11 +714,69 @@ function renderDiagnosis() {
   if (upd) upd.textContent = state.diagUpdatedAt ? `更新于 ${state.diagUpdatedAt}` : "";
 }
 
+// ---------------------------------------------------------------------------
+// 忙碌状态与统一渲染
+// ---------------------------------------------------------------------------
+
+function applyBusyState() {
+  const map = {
+    btnRestart: "restart",
+    btnRefresh: "refresh",
+    btnProbe: "probe",
+    btnApplyFixed: "applyFixed",
+  };
+  for (const [id, key] of Object.entries(map)) {
+    const b = $(id);
+    if (!b) continue;
+    const label = b.dataset.label || b.dataset.busyDefault || "";
+    if (state.busy && state.busyAction === key) {
+      b.innerHTML = `<span class="spinner"></span> ${esc(state.busyLabel)}`;
+    } else {
+      b.innerHTML = label;
+    }
+    b.disabled = state.busy;
+  }
+  const fixed = $("btnApplyFixed");
+  if (fixed) {
+    fixed.disabled =
+      state.busy || !(state.probe && state.probe.selected && state.probe.selected.length > 0);
+  }
+  const chk = $("chkWs");
+  if (chk) chk.disabled = state.busy;
+  const openBtn = $("btnOpenData");
+  if (openBtn) openBtn.disabled = state.busy;
+}
+
 function renderAll() {
-  renderStats();
+  const info = analyze(state.snapshot);
+  renderHeader();
+  renderBanner(info);
+  renderStep1(info);
+  renderStep2(info);
+  renderStep3(info);
   renderProbe();
   renderDiagnosis();
-  setBusy(state.busy);
+  applyBusyState();
+}
+
+async function runAction(key, label, fn) {
+  if (state.busy) return;
+  state.busy = true;
+  state.busyAction = key;
+  state.busyLabel = label;
+  renderAll();
+  try {
+    await fn();
+  } catch (e) {
+    const msg = errText(e);
+    toast(msg, "err", 6500);
+    addLog("err", msg);
+  } finally {
+    state.busy = false;
+    state.busyAction = null;
+    state.busyLabel = "";
+    renderAll();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -532,8 +811,89 @@ function appendResultLogs(res) {
   }
 }
 
+async function doQuickAccelerate() {
+  const s = state.snapshot;
+  if (!s || !s.steamRoot) {
+    toast("未找到 Steam，无法开启加速。", "warn");
+    return;
+  }
+  const running = s.steamRunning;
+  const ok = await confirmDialog(
+    "开启一键加速",
+    `应用会自动完成以下设置：\n\n1. 修改 hosts：让 Steam 启动时不再卡在联网检查（Fast-Fail）\n2. 给 Steam 桌面 / 开始菜单快捷方式和开机启动项追加 -websocket\n3. 清空缓存的 UDP 节点，让切换账号 / 重连也直接走快速通道\n\n所有修改都会先自动备份，之后可随时点“恢复原状”撤销。\n${
+      running ? "\nSteam 正在运行，应用时会先自动关闭 Steam，完成后请到第 3 步重新启动。\n" : ""
+    }\n需要管理员权限，将弹出系统确认框（UAC），请点“是”。`,
+    "立即加速"
+  );
+  if (!ok) return;
+
+  await runAction("quickfix", "正在开启加速...", async () => {
+    addLog("step", "开始一键加速（Fast-Fail + -websocket + 清空 UDP CM 缓存）...");
+    const res = await invoke("apply_fastfail", { patchWebsocket: true });
+    appendResultLogs(res);
+    toast(
+      res.ok ? "加速已开启！请到第 3 步重启 Steam 验证。" : res.message || "操作未成功",
+      res.ok ? "ok" : "warn",
+      6500
+    );
+    await loadSnapshot();
+  });
+}
+
+async function doRestore() {
+  const ok = await confirmDialog(
+    "恢复原状",
+    "确定要恢复原状吗？将会：\n\n• 移除 hosts 中由本工具写入的快速通道规则\n• 还原 Steam 快捷方式和开机启动项的 -websocket 参数（如有）\n• 还原清空过的 UDP CM 缓存\n\n修改前仍会自动备份；若 Steam 正在运行会先自动关闭。\n需要管理员权限，将弹出系统确认框（UAC）。",
+    "恢复原状"
+  );
+  if (!ok) return;
+
+  await runAction("restore", "正在恢复原状...", async () => {
+    addLog("step", "恢复原状：移除 hosts 规则并还原启动参数与 UDP CM 缓存...");
+    const res = await invoke("restore_default");
+    appendResultLogs(res);
+    toast(res.message, res.ok ? "ok" : "warn", 6000);
+    await loadSnapshot();
+  });
+}
+
+async function doRestartSteam() {
+  const s = state.snapshot;
+  if (!s || !s.steamRoot) {
+    toast("未找到 Steam，无法重启。", "warn");
+    return;
+  }
+  const websocket = $("chkWs").checked;
+  const ok = await confirmDialog(
+    "重启 Steam 并测速",
+    `将关闭正在运行的 Steam（如果开着），然后${
+      websocket ? "带 -websocket 参数" : ""
+    }重新启动并等待启动完成，最多约 4 分钟。\n\n期间请不要手动操作，完成后会显示本次启动耗时。`,
+    "开始"
+  );
+  if (!ok) return;
+
+  await runAction("restart", "等待 Steam 启动完成...", async () => {
+    addLog("step", `重启 Steam 并测量启动耗时（-websocket ${websocket ? "开启" : "关闭"}）...`);
+    const seconds = await invoke("restart_steam", { websocket });
+    if (seconds !== null && seconds !== undefined) {
+      const v = Number(seconds);
+      state.lastRestart = { seconds: v, at: nowTime() };
+      const msg = `本次 Steam 启动耗时：${v.toFixed(2)} 秒`;
+      addLog("ok", msg);
+      toast(msg, "ok", 6000);
+    } else {
+      state.lastRestart = null;
+      const msg = "未在 240 秒内检测到启动完成（可能需要手动登录）；登录后点“刷新状态”即可看到记录。";
+      addLog("warn", msg);
+      toast(msg, "warn", 6500);
+    }
+    await loadSnapshot();
+  });
+}
+
 async function doProbe() {
-  await runWithBusy($("btnProbe"), "测试中...", async () => {
+  await runAction("probe", "测试中...", async () => {
     addLog("step", "开始探测 api.steampowered.com 候选 IP（系统 DNS + 公共 DNS + DoH）...");
     const outcome = await invoke("probe_api", { extraIps: [], timeoutMs: 4000 });
     state.probe = outcome;
@@ -560,83 +920,17 @@ async function doApplyFixed() {
   );
   if (!ok) return;
 
-  await runWithBusy($("btnApplyFixed"), "应用中...", async () => {
+  await runAction("applyFixed", "应用中...", async () => {
     addLog("step", `应用固定 IP：${p.selected.join(", ")}${patchWs ? "（同时补齐 -websocket）" : ""}`);
-    const res = await invoke("apply_fixed", {
-      ips: p.selected,
-      patchWebsocket: patchWs,
-    });
+    const res = await invoke("apply_fixed", { ips: p.selected, patchWebsocket: patchWs });
     appendResultLogs(res);
     toast(res.message, res.ok ? "ok" : "warn", 6000);
-    await loadSnapshot();
-  });
-}
-
-async function doApplyFailFast() {
-  const patchWs = $("chkWs").checked;
-  const ok = await confirmDialog(
-    "启用应急 Fast-Fail 模式",
-    `将把 hosts 中的 api.steampowered.com 指向 127.0.0.1（修改前自动备份），让 CM 列表请求立即失败，Steam 改用缓存列表登录。\n\n同时会清空 Steam 缓存的 UDP CM 节点列表（config.vdf，修改前自动备份），这样在客户端内切换账号 / 重连时会直接走 WebSocket，不再等 30 秒 UDP 超时。\n\n${
-      patchWs ? "同时为 Steam 快捷方式 / 开机启动项追加 -websocket 参数。\n" : ""
-    }\n若 Steam 正在运行，会先自动关闭 Steam 再应用（完成后请重新启动 Steam）。\n注意：依赖该域名的商店 / 好友 / 库存等功能可能受影响。\n需要管理员权限，将弹出 UAC 确认窗口。`,
-    "启用"
-  );
-  if (!ok) return;
-
-  await runWithBusy($("btnApplyFailFast"), "应用中...", async () => {
-    addLog("step", `启用应急 Fast-Fail${patchWs ? "（同时补齐 -websocket）" : ""}`);
-    const res = await invoke("apply_fastfail", { patchWebsocket: patchWs });
-    appendResultLogs(res);
-    toast(res.message, res.ok ? "ok" : "warn", 6000);
-    await loadSnapshot();
-  });
-}
-
-async function doRestore() {
-  const ok = await confirmDialog(
-    "恢复默认设置",
-    "将移除 hosts 中由本工具写入的规则（修改前自动备份），还原 Steam 快捷方式 / 开机启动项中的 -websocket 参数（如有），并还原清空过的 UDP CM 缓存。\n\n若 Steam 正在运行，会先自动关闭 Steam。\n需要管理员权限，将弹出 UAC 确认窗口。",
-    "恢复"
-  );
-  if (!ok) return;
-
-  await runWithBusy($("btnRestore"), "恢复中...", async () => {
-    addLog("step", "恢复默认设置：移除 hosts 规则并还原启动参数...");
-    const res = await invoke("restore_default");
-    appendResultLogs(res);
-    toast(res.message, res.ok ? "ok" : "warn", 6000);
-    await loadSnapshot();
-  });
-}
-
-async function doRestartSteam() {
-  const websocket = $("chkWs").checked;
-  const ok = await confirmDialog(
-    "重启 Steam 并测量启动耗时",
-    `将关闭正在运行的 Steam（如已开启），然后${websocket ? "带 -websocket 参数" : ""}重新启动并等待启动完成，最多约 4 分钟。\n\n期间请勿手动操作，完成后会显示本次启动耗时。`,
-    "开始"
-  );
-  if (!ok) return;
-
-  await runWithBusy($("btnRestart"), "等待启动完成...", async () => {
-    addLog("step", `重启 Steam 并测量启动耗时（-websocket ${websocket ? "开启" : "关闭"}）...`);
-    const seconds = await invoke("restart_steam", { websocket });
-    if (seconds !== null && seconds !== undefined) {
-      const v = Number(seconds);
-      const msg = `本次 Steam 启动耗时：${v.toFixed(2)} 秒`;
-      addLog("ok", msg);
-      toast(msg, "ok", 6000);
-    } else {
-      const msg = "未在 240 秒内检测到启动完成（可能需要手动登录）；登录后点击“重新检测”即可看到记录。";
-      addLog("warn", msg);
-      toast(msg, "warn", 6500);
-    }
     await loadSnapshot();
   });
 }
 
 async function doRefresh() {
-  await runWithBusy($("btnRefresh"), "检测中...", async () => {
+  await runAction("refresh", "检测中...", async () => {
     await loadSnapshot();
     addLog("info", "已重新检测当前状态");
   });
@@ -655,35 +949,29 @@ async function doOpenDataDir() {
 // ---------------------------------------------------------------------------
 
 function bind() {
-  const buttons = [
-    "btnProbe",
-    "btnApplyFixed",
-    "btnApplyFailFast",
-    "btnRestore",
-    "btnRestart",
-    "btnRefresh",
-    "btnOpenData",
-  ];
-  for (const id of buttons) {
+  for (const id of ["btnRefresh", "btnRestart", "btnProbe", "btnApplyFixed", "btnOpenData"]) {
     const b = $(id);
     if (b) b.dataset.label = b.innerHTML;
   }
+  $("btnRefresh").addEventListener("click", doRefresh);
+  $("btnRestart").addEventListener("click", doRestartSteam);
   $("btnProbe").addEventListener("click", doProbe);
   $("btnApplyFixed").addEventListener("click", doApplyFixed);
-  $("btnApplyFailFast").addEventListener("click", doApplyFailFast);
-  $("btnRestore").addEventListener("click", doRestore);
-  $("btnRestart").addEventListener("click", doRestartSteam);
-  $("btnRefresh").addEventListener("click", doRefresh);
   $("btnOpenData").addEventListener("click", doOpenDataDir);
   $("chkWs").addEventListener("change", () => {
     /* 仅影响下一次操作 */
+  });
+  $("step2Actions").addEventListener("click", (ev) => {
+    const act = ev.target.closest("[data-act]")?.dataset.act;
+    if (act === "quickfix") doQuickAccelerate();
+    if (act === "restore") doRestore();
   });
 }
 
 async function init() {
   bind();
   renderEventLog();
-  setBusy(true);
+  renderAll();
   try {
     await loadSnapshot();
     addLog("info", "已载入当前状态");
@@ -691,10 +979,8 @@ async function init() {
     const msg = `读取当前状态失败：${errText(e)}`;
     toast(msg, "err", 6500);
     addLog("err", msg);
-  } finally {
-    setBusy(false);
-    renderAll();
   }
+  renderAll();
 }
 
 window.addEventListener("DOMContentLoaded", init);

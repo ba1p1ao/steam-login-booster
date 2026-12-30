@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <div class="logo" aria-hidden="true">
-          <svg viewBox="0 0 48 48" width="34" height="34">
+          <svg viewBox="0 0 48 48" width="36" height="36">
             <defs>
               <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
                 <stop offset="0" stop-color="#66c0f4" />
@@ -24,51 +24,95 @@
           </svg>
         </div>
         <div>
-          <h1>Steam 登录加速器 <span class="ver" id="version">v0.1.0</span></h1>
-          <p class="sub">解决 Steam 启动 / 登录卡顿：固定解析 · Fast-Fail · 强制 WebSocket</p>
+          <h1>Steam 登录加速器 <span class="ver" id="version">v0.2.0</span></h1>
+          <p class="sub">启动慢、切换账号要等 30 秒？按下面 3 步操作，1 分钟搞定</p>
         </div>
       </div>
       <div class="top-actions">
         <span class="admin-pill" id="adminPill">-</span>
-        <button class="btn ghost" id="btnRefresh">重新检测</button>
+        <button class="btn ghost" id="btnRefresh">刷新状态</button>
       </div>
     </header>
 
     <main class="content">
-      <section class="stats" id="stats"></section>
+      <!-- 顶部状态横幅 -->
+      <section class="banner" id="statusBanner"></section>
 
-      <section class="grid">
-        <div class="col">
+      <!-- 三步引导 -->
+      <section class="steps">
+        <article class="step-card" id="step1">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <div class="step-head">
+              <h2>检查状态 <span class="step-sub">（自动完成，不用操作）</span></h2>
+              <span class="step-state" id="step1State"></span>
+            </div>
+            <div class="checklist" id="step1Body"></div>
+          </div>
+        </article>
+
+        <article class="step-card" id="step2">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <div class="step-head">
+              <h2>开启加速</h2>
+              <span class="step-state" id="step2State"></span>
+            </div>
+            <p class="step-desc" id="step2Desc"></p>
+            <div class="step-actions" id="step2Actions"></div>
+            <div class="hint" id="step2Hint"></div>
+          </div>
+        </article>
+
+        <article class="step-card" id="step3">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <div class="step-head">
+              <h2>重启 Steam 验证</h2>
+              <span class="step-state" id="step3State"></span>
+            </div>
+            <p class="step-desc">
+              点下面的按钮：应用会自动关闭 Steam（如果开着）并重新启动计时；也可以直接双击桌面的 Steam 图标。
+              启动完成后，点 Steam 右下角头像 → 切换账户，选另一个账号试试，应该几秒内就能进去。
+            </p>
+            <div class="step-actions">
+              <button class="btn primary big" id="btnRestart">重启 Steam 并测速</button>
+              <label class="check inline">
+                <input type="checkbox" id="chkWs" checked />
+                <span>启动时带 <code>-websocket</code>（推荐保持勾选）</span>
+              </label>
+            </div>
+            <div id="lastResult"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- 高级选项与诊断（默认折叠） -->
+      <details class="advanced" id="advanced">
+        <summary>高级选项与详细诊断（普通用户无需操作，遇到问题时可展开）</summary>
+        <div class="advanced-body">
           <div class="panel">
             <div class="panel-head">
-              <h2>线路测试</h2>
+              <h2>测试线路并使用固定 IP 模式（高级）</h2>
               <button class="btn primary small" id="btnProbe">测试 API 可达性</button>
             </div>
+            <p class="muted small" style="margin:0 0 8px">
+              固定 IP 模式只在 Steam 联网接口（api.steampowered.com）能正常访问时有效；
+              如果接口被整体阻断，请直接用上面的“一键加速（Fast-Fail）”。先测试，再点“应用固定 IP”。
+            </p>
             <div id="probeArea" class="probe-area"></div>
+            <div class="actions" style="margin-top:10px">
+              <button class="btn primary" id="btnApplyFixed" disabled>应用固定 IP</button>
+            </div>
+            <div class="hint" id="applyHint"></div>
           </div>
 
           <div class="panel">
             <div class="panel-head">
-              <h2>应用加速</h2>
+              <h2>详细诊断</h2>
+              <span class="muted small" id="diagUpdated"></span>
             </div>
-            <label class="check">
-              <input type="checkbox" id="chkWs" checked />
-              <span>同时为 Steam 快捷方式 / 开机启动项追加 <code>-websocket</code></span>
-            </label>
-            <div class="actions">
-              <button class="btn primary" id="btnApplyFixed" disabled>应用固定 IP</button>
-              <button class="btn warn" id="btnApplyFailFast">启用应急 Fast-Fail</button>
-              <button class="btn ghost" id="btnRestore">恢复默认</button>
-            </div>
-            <div class="hint" id="applyHint">先测试线路，或直接启用 Fast-Fail。</div>
-            <div class="divider"></div>
-            <div class="restart-row">
-              <div>
-                <strong>重启 Steam 并测量启动耗时</strong>
-                <div class="muted small">重启会关闭当前 Steam，测量结果写入日志</div>
-              </div>
-              <button class="btn" id="btnRestart">重启并测量</button>
-            </div>
+            <div id="diagArea"></div>
           </div>
 
           <div class="panel">
@@ -79,17 +123,7 @@
             <div id="eventLog" class="event-log"></div>
           </div>
         </div>
-
-        <div class="col">
-          <div class="panel">
-            <div class="panel-head">
-              <h2>诊断信息</h2>
-              <span class="muted small" id="diagUpdated"></span>
-            </div>
-            <div id="diagArea"></div>
-          </div>
-        </div>
-      </section>
+      </details>
     </main>
 
     <div id="modalRoot"></div>
