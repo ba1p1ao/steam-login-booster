@@ -1,6 +1,6 @@
 [package]
 name = "steam-login-booster"
-version = "0.2.0"
+version = "0.2.1"
 description = "Steam 登录加速器 / Steam Login Booster"
 authors = ["ba1p1ao <1732734010@qq.com>"]
 edition = "2021"

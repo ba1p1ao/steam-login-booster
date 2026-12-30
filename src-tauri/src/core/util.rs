@@ -42,6 +42,15 @@ pub fn log_line(level: &str, msg: &str) {
     }
 }
 
+/// 读取文本文件，非法 UTF-8 字节用替代符替换后返回。
+/// Steam 的日志（如 console_log.txt）可能混入 GBK 编码的中文错误信息，
+/// 直接 read_to_string 会整文件失败，所以读取 Steam 日志必须走这个函数。
+pub fn read_text_lossy(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 pub fn timestamp_compact() -> String {
     Local::now().format("%Y%m%d-%H%M%S-%3f").to_string()
 }

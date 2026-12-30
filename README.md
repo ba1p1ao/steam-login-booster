@@ -1,6 +1,6 @@
 # Steam 登录加速器 · Steam Login Booster
 
-Windows 桌面工具（Tauri + Rust），用于解决 Steam 启动、登录缓慢的问题。当前版本：`v0.2.0`。
+Windows 桌面工具（Tauri + Rust），用于解决 Steam 启动、登录缓慢的问题。当前版本：`v0.2.1`。
 
 Steam 启动链路上有三个串行的卡顿点：
 

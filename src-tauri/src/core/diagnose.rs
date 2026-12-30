@@ -1,7 +1,6 @@
 use chrono::{Duration, Local, NaiveDateTime};
 use regex::Regex;
 use serde::Serialize;
-use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -72,6 +71,14 @@ pub struct Snapshot {
     pub log_file: String,
 }
 
+/// 解析日志行首的时间戳 `[2026-12-30 10:58:54]`。
+pub fn parse_log_timestamp(line: &str) -> Option<NaiveDateTime> {
+    if line.starts_with('[') && line.len() >= 21 {
+        return NaiveDateTime::parse_from_str(&line[1..20], "%Y-%m-%d %H:%M:%S").ok();
+    }
+    None
+}
+
 pub fn parse_startup_time(line: &str) -> Option<f64> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -82,9 +89,9 @@ pub fn parse_startup_time(line: &str) -> Option<f64> {
 
 pub fn startup_stats(steam_root: &Path) -> StartupStats {
     let log = steam_root.join("logs").join("console_log.txt");
-    let text = match fs::read_to_string(&log) {
-        Ok(t) => t,
-        Err(_) => return StartupStats::default(),
+    let text = match util::read_text_lossy(&log) {
+        Some(t) => t,
+        None => return StartupStats::default(),
     };
     let all: Vec<f64> = text.lines().filter_map(parse_startup_time).collect();
     if all.is_empty() {
@@ -122,9 +129,9 @@ fn round1(v: f64) -> f64 {
 
 pub fn cm_stats(steam_root: &Path) -> CmStats {
     let log = steam_root.join("logs").join("connection_log.txt");
-    let text = match fs::read_to_string(&log) {
-        Ok(t) => t,
-        Err(_) => return CmStats::default(),
+    let text = match util::read_text_lossy(&log) {
+        Some(t) => t,
+        None => return CmStats::default(),
     };
 
     static RE_START: OnceLock<Regex> = OnceLock::new();
@@ -209,9 +216,9 @@ pub fn cm_stats(steam_root: &Path) -> CmStats {
 
 pub fn conn_stats(steam_root: &Path) -> ConnStats {
     let log = steam_root.join("logs").join("connection_log.txt");
-    let text = match fs::read_to_string(&log) {
-        Ok(t) => t,
-        Err(_) => return ConnStats::default(),
+    let text = match util::read_text_lossy(&log) {
+        Some(t) => t,
+        None => return ConnStats::default(),
     };
     let cutoff = (Local::now() - Duration::days(30))
         .format("%Y-%m-%d")
@@ -302,5 +309,28 @@ mod tests {
             Some(3.37)
         );
         assert_eq!(parse_startup_time("no match here"), None);
+    }
+
+    #[test]
+    fn parse_line_timestamp() {
+        let ts = parse_log_timestamp("[2026-12-30 10:58:54] System startup time: 3.09 seconds").unwrap();
+        assert_eq!(ts.format("%H:%M:%S").to_string(), "10:58:54");
+        assert!(parse_log_timestamp("System startup time: 3.09 seconds").is_none());
+    }
+
+    #[test]
+    fn lossy_read_handles_non_utf8_log() {
+        // 模拟 Steam 日志中混入 GBK 字节的情况：read_to_string 会失败，lossy 读取仍可拿到关键行
+        let tmp = std::env::temp_dir().join("slb_lossy_console_test.txt");
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice("[2026-12-30 10:58:54] Error: AppError_46 with \"".as_bytes());
+        bytes.extend_from_slice(&[0xB2, 0xD9, 0xD7, 0xF7]); // GBK “操作”
+        bytes.extend_from_slice("\"\r\n[2026-12-30 10:58:54] System startup time: 3.09 seconds\r\n".as_bytes());
+        std::fs::write(&tmp, &bytes).unwrap();
+        assert!(std::fs::read_to_string(&tmp).is_err());
+        let text = util::read_text_lossy(&tmp).unwrap();
+        let hit = text.lines().find_map(parse_startup_time);
+        assert_eq!(hit, Some(3.09));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

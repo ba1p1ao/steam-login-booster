@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::util::hidden;
+use super::util::{self, hidden};
 
 /// 通过注册表与常见安装目录定位 Steam。
 pub fn find_steam_path() -> Option<PathBuf> {
@@ -140,7 +140,8 @@ pub fn restart_steam_and_measure(steam_root: &Path, websocket: bool) -> Result<O
     }
     std::thread::sleep(Duration::from_secs(2));
 
-    let before = std::fs::read_to_string(&console)
+    // 注意：console_log.txt 可能混有 GBK 字节，不能用 read_to_string。
+    let before = util::read_text_lossy(&console)
         .map(|s| s.lines().count())
         .unwrap_or(0);
 
@@ -150,16 +151,29 @@ pub fn restart_steam_and_measure(steam_root: &Path, websocket: bool) -> Result<O
     }
     cmd.spawn()
         .map_err(|e| format!("启动 Steam 失败: {e}"))?;
+    let spawn_at = chrono::Local::now().naive_local();
 
     let deadline = Instant::now() + Duration::from_secs(240);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(1));
-        if let Ok(text) = std::fs::read_to_string(&console) {
+        if let Some(text) = util::read_text_lossy(&console) {
             let lines: Vec<&str> = text.lines().collect();
             if lines.len() > before {
                 for line in lines.iter().skip(before) {
                     if let Some(v) = super::diagnose::parse_startup_time(line) {
                         return Ok(Some(v));
+                    }
+                }
+            } else if lines.len() < before {
+                // 日志被轮转 / 重建（行数变少）：只接受本次启动时间之后的记录。
+                for line in &lines {
+                    if let Some(ts) = super::diagnose::parse_log_timestamp(line) {
+                        if ts + chrono::Duration::seconds(5) < spawn_at {
+                            continue;
+                        }
+                        if let Some(v) = super::diagnose::parse_startup_time(line) {
+                            return Ok(Some(v));
+                        }
                     }
                 }
             }
