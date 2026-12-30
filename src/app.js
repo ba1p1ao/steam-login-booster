@@ -479,6 +479,13 @@ function renderDiagnosis() {
             : "应急 Fast-Fail（127.0.0.1）"
         }
       </div>
+      <div class="muted small" style="margin-top:4px">
+        UDP CM 缓存（config.vdf）：${
+          s.cmCacheCleared
+            ? '<span class="ok-text">已清空</span>（重连 / 切换账号直接走 WebSocket）'
+            : "正常（保留 netfilter 列表）"
+        }
+      </div>
     </div>`);
 
   box.innerHTML = sections.join("");
@@ -517,6 +524,12 @@ function appendResultLogs(res) {
   }
   for (const x of res.restored || []) addLog("ok", `已还原启动参数: ${x}`);
   for (const x of res.failed || []) addLog("warn", `还原失败: ${x}`);
+  if (res.cmCache && res.cmCache.message) {
+    addLog(
+      res.cmCache.ok ? (res.cmCache.changed ? "ok" : "info") : "warn",
+      res.cmCache.message
+    );
+  }
 }
 
 async function doProbe() {
@@ -563,9 +576,9 @@ async function doApplyFailFast() {
   const patchWs = $("chkWs").checked;
   const ok = await confirmDialog(
     "启用应急 Fast-Fail 模式",
-    `将把 hosts 中的 api.steampowered.com 指向 127.0.0.1（修改前自动备份），让 CM 列表请求立即失败，Steam 改用缓存列表登录。\n\n${
+    `将把 hosts 中的 api.steampowered.com 指向 127.0.0.1（修改前自动备份），让 CM 列表请求立即失败，Steam 改用缓存列表登录。\n\n同时会清空 Steam 缓存的 UDP CM 节点列表（config.vdf，修改前自动备份），这样在客户端内切换账号 / 重连时会直接走 WebSocket，不再等 30 秒 UDP 超时。\n\n${
       patchWs ? "同时为 Steam 快捷方式 / 开机启动项追加 -websocket 参数。\n" : ""
-    }\n注意：依赖该域名的商店 / 好友 / 库存等功能可能受影响。\n需要管理员权限，将弹出 UAC 确认窗口。`,
+    }\n若 Steam 正在运行，会先自动关闭 Steam 再应用（完成后请重新启动 Steam）。\n注意：依赖该域名的商店 / 好友 / 库存等功能可能受影响。\n需要管理员权限，将弹出 UAC 确认窗口。`,
     "启用"
   );
   if (!ok) return;
@@ -582,7 +595,7 @@ async function doApplyFailFast() {
 async function doRestore() {
   const ok = await confirmDialog(
     "恢复默认设置",
-    "将移除 hosts 中由本工具写入的规则（修改前自动备份），并还原 Steam 快捷方式 / 开机启动项中的 -websocket 参数（如有）。\n\n需要管理员权限，将弹出 UAC 确认窗口。",
+    "将移除 hosts 中由本工具写入的规则（修改前自动备份），还原 Steam 快捷方式 / 开机启动项中的 -websocket 参数（如有），并还原清空过的 UDP CM 缓存。\n\n若 Steam 正在运行，会先自动关闭 Steam。\n需要管理员权限，将弹出 UAC 确认窗口。",
     "恢复"
   );
   if (!ok) return;

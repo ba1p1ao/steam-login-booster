@@ -1,6 +1,6 @@
 # Steam 登录加速器 · Steam Login Booster
 
-Windows 桌面工具（Tauri + Rust），用于解决 Steam 启动、登录缓慢的问题。当前版本：`v0.1.0`。
+Windows 桌面工具（Tauri + Rust），用于解决 Steam 启动、登录缓慢的问题。当前版本：`v0.1.1`。
 
 Steam 启动链路上有三个串行的卡顿点：
 
@@ -23,7 +23,7 @@ Steam 启动链路上有三个串行的卡顿点：
 
 1. 打开应用后自动检测：Steam 安装路径、hosts 当前规则、Steam 启动入口（桌面/开始菜单快捷方式与开机启动项）、账号选择器状态，以及历史启动耗时诊断。
 2. 点击 **测试 API 可达性**：应用通过系统 DNS、公共 DNS 与 DoH 收集候选 IP，逐个测试 TCP 443 + TLS + 实际 CM 列表接口并做稳定性复测，给出推荐模式与选用 IP。
-3. 点击 **应用固定 IP** 或 **启用应急 Fast-Fail**：修改前自动备份 hosts 与快捷方式参数；可选同时为快捷方式/启动项追加 `-websocket`。
+3. 点击 **应用固定 IP** 或 **启用应急 Fast-Fail**：修改前自动备份 hosts 与快捷方式参数；可选同时为快捷方式/启动项追加 `-websocket`。启用 Fast-Fail 时还会清空 Steam 缓存的 UDP CM 节点列表（`config.vdf`，修改前自动备份），使客户端内切换账号/重连也直接走 WebSocket，详见下文“切换账号慢”。若 Steam 正在运行会先自动关闭再应用。
 4. 可选：点击 **重启并测量**，应用会关闭 Steam、重新启动并等待 `console_log.txt` 写入本次启动耗时。
 5. 想撤销全部改动时点击 **恢复默认**：移除 hosts 中的标记区块，并按快照还原快捷方式/启动项的原始参数。
 
@@ -32,7 +32,7 @@ Steam 启动链路上有三个串行的卡顿点：
 | 模式 | 做法 | 适用场景 |
 | --- | --- | --- |
 | 固定 IP + WebSocket | hosts 写入 1~3 个实测可用的 `api.steampowered.com` 边缘 IP；快捷方式、启动项追加 `-websocket` | `api.steampowered.com` 可访问，追求最快启动 |
-| 应急 Fast-Fail + WebSocket | hosts 将 `api.steampowered.com` 指向 `127.0.0.1`，让 CM 列表请求立即失败；快捷方式、启动项追加 `-websocket` | API 被阻断/不稳定且没有可用代理 |
+| 应急 Fast-Fail + WebSocket | hosts 将 `api.steampowered.com` 指向 `127.0.0.1`，让 CM 列表请求立即失败；快捷方式、启动项追加 `-websocket`；并清空 `config.vdf` 中缓存的 UDP CM 列表，让重连/切换账号直接走 WebSocket | API 被阻断/不稳定；经常在客户端内切换账号 |
 
 Fast-Fail 会让依赖 `api.steampowered.com` 的部分在线功能（如部分商店/好友请求）受影响，但 Steam 会使用缓存的 CM 列表完成登录，启动最快。应用内 **恢复默认** 可随时撤销。
 
@@ -47,8 +47,23 @@ Fast-Fail 会让依赖 `api.steampowered.com` 的部分在线功能（如部分�
 | 固定 IP + `-websocket`（21:48，API 阻断窗口） | 86.82 秒 | `GetCMListForConnect` 本身等了约 85 秒，hosts 救不了整体阻断 |
 | 应急 Fast-Fail + `-websocket` | **3.37 秒** | 关闭账号选择器后，本机当前采用 |
 | 代理启动 + `-websocket`（旧版脚本，2026-12-07） | 10.37 秒 | 临时开启 IE/WinINet 系统代理后启动 |
+| 客户端内切换账号（Fast-Fail + `-websocket`，未清 UDP CM 缓存，2026-12-30 10:13） | 35.28 秒 | 切换账号后的新一轮登录不沿用 `-websocket`，掷到 UDP 后收到 `Service Unavailable`，等满 30 秒超时才回退 WebSocket |
+| 清空 UDP CM 缓存后无参数启动（2026-12-30 10:30） | **3.34 秒** | 日志 `No NetFilter CMs, defaulting to WebSockets`，无需 `-websocket` 也直接走 WebSocket |
 
 **关键结论**：只要本机到 CM 的 UDP 27017 不通，`-websocket` 就能避开随机的 30 秒超时；`GetCMListForConnect` 请求本身若被整体阻断，hosts 固定 IP 帮不上忙，需要 Fast-Fail 或代理。
+
+### 切换账号慢（v0.1.1 修复）
+
+现象：自动登录的账号启动很快，但在 Steam 客户端里切换到另一个账号后要等 30 多秒。
+
+原因：`-websocket` 只对 Steam **进程启动时**的那次登录生效；在客户端内切换账号会触发一轮新的登录任务（`LogOff()` → `LogOn()`），它不再看启动参数，而是重新按百分比在 UDP 与 WebSocket 之间随机选择（日志：`CM Directory list says 57% of connections should be websockets, we rolled 89 - using UDP as default`）。一旦选中 UDP 且该线路登录失败（`RecvMsgClientLogOnResponse 'Service Unavailable'`），Steam 要等约 30 秒连接超时才会重连并回退 WebSocket。
+
+修复：Fast-Fail 模式下 `GetCMListForConnect` 本就失败，Steam 会退回本地缓存的 CM 列表。v0.1.1 在应用 Fast-Fail 时把 `Steam\config\config.vdf` 中缓存的 netfilter（UDP）节点列表字段 `"CM"` 清空（保留 `"CMWebSocket"` 的 WebSocket 缓存），Steam 找不到 UDP 节点时会打印 `No NetFilter CMs, defaulting to WebSockets`，于是任何重连/切换账号都直接走 WebSocket，无需再等 30 秒。
+
+- 修改前自动备份 `config.vdf` 并记录原始 `"CM"` 值；**恢复默认**会把它还原。
+- 应用前会先关闭 Steam（避免退出时用内存配置覆盖修改），完成后重新启动 Steam 即可。
+- 若 Steam 尚未缓存任何 WebSocket 节点（`CMWebSocket` 为空），会跳过清空并提示，避免无节点可用。
+- 固定 IP 模式下 `GetCMListForConnect` 可正常访问，Steam 会重新拉取包含 UDP 节点的目录列表，因此该修复主要针对 Fast-Fail 模式；经常切换账号建议使用 Fast-Fail。
 
 ## 诊断指标
 
@@ -67,6 +82,8 @@ Fast-Fail 会让依赖 `api.steampowered.com` 的部分在线功能（如部分�
 | `backups\hosts-时间戳.bak` | 每次修改 hosts 前的完整备份 |
 | `shortcuts-snapshot.json` | 快捷方式/启动项原始参数快照（用于“恢复默认”） |
 | `shortcut-backups\` | 快照的历史备份 |
+| `steam-config-backups\config.vdf-时间戳.bak` | 清空 UDP CM 缓存前的 `config.vdf` 完整备份 |
+| `cm-cache-snapshot.json` | 原始 `"CM"` 字段快照（用于“恢复默认”还原 UDP CM 缓存） |
 | `tasks\` | 提权子任务的临时输入/输出文件（完成后自动清理） |
 | `logs\SteamLoginBooster-yyyyMMdd.log` | 运行日志 |
 
@@ -81,7 +98,8 @@ Fast-Fail 会让依赖 `api.steampowered.com` 的部分在线功能（如部分�
 - **SmartScreen 提示“Windows 已保护你的电脑”**：应用未签名，点“更多信息”→“仍要运行”。
 - **点击应用后没有弹 UAC 或等待很久**：提权会启动本应用的管理员子进程执行任务，若被安全软件拦截会超时报错，重试即可。
 - **杀毒软件误报**：工具会修改 hosts 并扫描快捷方式，行为上可能触发启发式告警；可从源码自行构建校验。
-- **恢复默认能做什么**：移除 hosts 里的 `SteamLoginBooster` 标记区块，并还原快照中的快捷方式参数；没有快照时会兜底移除 `-websocket`。
+- **恢复默认能做什么**：移除 hosts 里的 `SteamLoginBooster` 标记区块，还原快照中的快捷方式参数（没有快照时兜底移除 `-websocket`），并把清空过的 UDP CM 缓存写回 `config.vdf`。
+- **在客户端里切换账号后仍等 30 秒？** 确认使用的是 Fast-Fail 模式并重新执行一次“启用应急 Fast-Fail”，使工具清空 `config.vdf` 的 UDP CM 缓存；也可在“诊断信息 → UDP CM 缓存”确认显示“已清空”。
 - **和旧版 PowerShell 脚本的关系**：`legacy/` 目录保留了 v1.1.0 的脚本（含代理启动模式）。Rust 版与旧版共用同一套 hosts 标记与快照格式，可互相识别；需要使用临时系统代理时仍可用 `legacy/Start-Steam-WithProxy.ps1`。
 
 ## 从源码构建

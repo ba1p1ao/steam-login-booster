@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::core::cmcache;
 use crate::core::hosts;
 use crate::core::launch;
 use crate::core::net;
@@ -34,6 +35,7 @@ pub struct TaskResult {
     pub ips: Vec<String>,
     pub hosts_backup: Option<String>,
     pub ws: Option<launch::WsSummary>,
+    pub cm_cache: Option<cmcache::CmCacheSummary>,
     pub restored: Vec<String>,
     pub failed: Vec<String>,
 }
@@ -329,12 +331,33 @@ fn apply_failfast(task: &ElevatedTask) -> TaskResult {
     }
 
     let ws = patch_ws_if_needed(task);
+    let steam_root = task
+        .steam_root
+        .clone()
+        .map(PathBuf::from)
+        .or_else(steam::find_steam_path);
+    let cm_cache = match &steam_root {
+        Some(root) => cmcache::clear_cm_cache(root),
+        None => cmcache::CmCacheSummary {
+            ok: false,
+            changed: false,
+            message: "未找到 Steam 安装目录，未调整 UDP CM 缓存。".to_string(),
+        },
+    };
+    let mut message = "已启用应急快速失败：api.steampowered.com -> 127.0.0.1。重启 Steam 后生效；依赖该域名的部分在线功能可能受影响。".to_string();
+    if cm_cache.changed {
+        message.push_str(" 已清空缓存的 UDP CM 列表，之后重连/切换账号将直接走 WebSocket。");
+    } else if !cm_cache.ok {
+        message.push(' ');
+        message.push_str(&cm_cache.message);
+    }
     TaskResult {
         ok: true,
-        message: "已启用应急快速失败：api.steampowered.com -> 127.0.0.1。重启 Steam 后生效；依赖该域名的部分在线功能可能受影响。".to_string(),
+        message,
         ips: vec!["127.0.0.1".to_string()],
         hosts_backup: Some(backup.to_string_lossy().into_owned()),
         ws,
+        cm_cache: Some(cm_cache),
         ..Default::default()
     }
 }
@@ -371,12 +394,20 @@ fn restore(task: &ElevatedTask) -> TaskResult {
         failed = summary.failed;
     }
 
+    let cm_cache = cmcache::restore_cm_cache();
+    let mut message = "已移除 hosts 中的 SteamLoginBooster 规则，并还原 Steam 启动参数（如有）；重启 Steam 后生效。".to_string();
+    if cm_cache.changed {
+        message.push(' ');
+        message.push_str(&cm_cache.message);
+    }
+
     TaskResult {
         ok: true,
-        message: "已移除 hosts 中的 SteamLoginBooster 规则，并还原 Steam 启动参数（如有）；重启 Steam 后生效。".to_string(),
+        message,
         ips: Vec::new(),
         hosts_backup: Some(backup.to_string_lossy().into_owned()),
         ws: None,
+        cm_cache: Some(cm_cache),
         restored,
         failed,
     }

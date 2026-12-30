@@ -62,10 +62,27 @@ pub async fn apply_fixed(ips: Vec<String>, patch_websocket: bool) -> Result<Task
     .map_err(|e| format!("执行失败: {e}"))?
 }
 
+/// Fast-Fail / 恢复默认都会读写 Steam 的 config.vdf（清空或还原 UDP CM 缓存），
+/// 需要 Steam 处于退出状态，否则修改可能被 Steam 退出时的内存配置覆盖。
+fn prepare_steam_closed() -> Result<Option<String>, String> {
+    let root = steam::find_steam_path();
+    if let Some(r) = &root {
+        if steam::is_steam_running() {
+            util::log_line(
+                "STEP",
+                "检测到 Steam 正在运行，先关闭 Steam 以安全更新 config.vdf 缓存...",
+            );
+            steam::shutdown_steam(r)?;
+            util::log_line("OK", "Steam 已关闭");
+        }
+    }
+    Ok(root.map(|p| p.to_string_lossy().into_owned()))
+}
+
 #[tauri::command]
 pub async fn apply_fastfail(patch_websocket: bool) -> Result<TaskResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let steam_root = steam::find_steam_path().map(|p| p.to_string_lossy().into_owned());
+        let steam_root = prepare_steam_closed()?;
         let task = ElevatedTask {
             id: new_task_id(),
             kind: "applyFailFast".to_string(),
@@ -83,7 +100,7 @@ pub async fn apply_fastfail(patch_websocket: bool) -> Result<TaskResult, String>
 #[tauri::command]
 pub async fn restore_default() -> Result<TaskResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let steam_root = steam::find_steam_path().map(|p| p.to_string_lossy().into_owned());
+        let steam_root = prepare_steam_closed()?;
         let task = ElevatedTask {
             id: new_task_id(),
             kind: "restore".to_string(),

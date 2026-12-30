@@ -1,3 +1,4 @@
+pub mod cmcache;
 pub mod diagnose;
 pub mod hosts;
 pub mod launch;

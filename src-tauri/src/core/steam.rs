@@ -90,6 +90,31 @@ pub fn read_user_chooser(steam_root: &Path) -> Option<i32> {
     caps.get(1)?.as_str().parse::<i32>().ok()
 }
 
+/// 若 Steam 正在运行，以 `steam.exe -shutdown` 正常关闭并等待其退出（最多 90 秒）。
+/// 修改 `config.vdf` 等文件前必须先关闭 Steam，否则退出时可能被内存中的配置覆盖。
+pub fn shutdown_steam(steam_root: &Path) -> Result<(), String> {
+    if !is_steam_running() {
+        return Ok(());
+    }
+    let exe = steam_root.join("steam.exe");
+    if !exe.is_file() {
+        return Err(format!("未找到 steam.exe: {}", exe.display()));
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.arg("-shutdown");
+    hidden(&mut cmd);
+    let _ = cmd.status();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        if !is_steam_running() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err("Steam 未能自动关闭，请先手动完全退出 Steam 后再试。".to_string())
+}
+
 /// 关闭 Steam（如正在运行），以 -websocket 重启并测量启动耗时（秒）。
 /// 返回 Ok(None) 表示 240 秒内没有在 console_log.txt 中等到启动完成记录。
 pub fn restart_steam_and_measure(steam_root: &Path, websocket: bool) -> Result<Option<f64>, String> {

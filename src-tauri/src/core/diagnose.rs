@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use super::cmcache;
 use super::hosts;
 use super::launch::{self, TargetInfo};
 use super::net;
@@ -65,6 +66,8 @@ pub struct Snapshot {
     pub startup: StartupStats,
     pub cm: CmStats,
     pub conn: ConnStats,
+    /// config.vdf 中缓存的 UDP/netfilter CM 列表是否已清空（清空后重连/切换账号直接走 WebSocket）。
+    pub cm_cache_cleared: bool,
     pub data_dir: String,
     pub log_file: String,
 }
@@ -249,6 +252,7 @@ pub fn build_snapshot() -> Snapshot {
     let mut cm = CmStats::default();
     let mut conn = ConnStats::default();
     let mut chooser = None;
+    let mut cm_cache_cleared = false;
 
     if let Some(root) = &steam_root {
         let t = launch::get_targets(root);
@@ -258,6 +262,7 @@ pub fn build_snapshot() -> Snapshot {
         cm = cm_stats(root);
         conn = conn_stats(root);
         chooser = steam::read_user_chooser(root);
+        cm_cache_cleared = cmcache::read_cm_cache(root).cleared;
     }
 
     Snapshot {
@@ -274,6 +279,7 @@ pub fn build_snapshot() -> Snapshot {
         startup,
         cm,
         conn,
+        cm_cache_cleared,
         data_dir: util::data_dir().to_string_lossy().into_owned(),
         log_file: util::logs_dir()
             .join(format!(
